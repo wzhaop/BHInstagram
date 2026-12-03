@@ -6,26 +6,27 @@ on:
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ubuntu-latest
     env:
-      THEOS: /tmp/theos
+      THEOS: /home/runner/theos
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install tools
-        run: brew install ldid dpkg
-
-      - name: Setup Theos, SDK & Cephei
+      - name: Setup Theos, Linux Toolchain, SDK & Cephei
         run: |
-          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          sudo apt-get update
+          sudo apt-get install -y fakeroot perl curl xz-utils unzip python3 git build-essential zlib1g-dev
+          set +o pipefail
+          yes "" | bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+          set -o pipefail
+
           mkdir -p "$THEOS/sdks" "$THEOS/lib" "$THEOS/include/Cephei" "$THEOS/include/CepheiPrefs" "$THEOS/include/CepheiUI"
+          if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
+            curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o /tmp/sdk.tar.xz
+            tar -xf /tmp/sdk.tar.xz -C "$THEOS/sdks"
+          fi
 
-          # 下载 iOS 16.5 SDK
-          curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o /tmp/sdk.tar.xz
-          tar -xf /tmp/sdk.tar.xz -C "$THEOS/sdks"
-
-          # 自动拉取 Cephei 框架与头文件
           python3 - << 'PY'
           import json, urllib.request, subprocess, os, shutil, glob
 
@@ -57,7 +58,6 @@ jobs:
                       shutil.rmtree(dst)
                   shutil.copytree(matches[0], dst, symlinks=True)
 
-          # 若框架内缺少 Headers，从 libcephei 源码补齐
           need_hdrs = any(not glob.glob(os.path.join(theos, "lib", fw, "Headers", "*.h")) for fw in ("Cephei.framework", "CepheiPrefs.framework", "CepheiUI.framework"))
           if need_hdrs:
               subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/hbang/libcephei.git", "/tmp/libcephei"])
