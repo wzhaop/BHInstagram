@@ -14,19 +14,20 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install System Dependencies (incl. real libtinfo5 & libxml2)
+      - name: Install System Dependencies
         run: |
-          # 从官方 jammy 源安装真正的 libtinfo5（提供 NCURSES_TINFO_5.0.19991023），装完即移除源避免冲突
-          echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://archive.ubuntu.com/ubuntu jammy universe" | sudo tee /etc/apt/sources.list.d/jammy.list
+          # 使用同机房的 Azure Ubuntu 镜像安装 jammy 的 libtinfo5/libncurses5，装完立即移除源
+          echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://azure.archive.ubuntu.com/ubuntu jammy universe" | sudo tee /etc/apt/sources.list.d/jammy.list
           sudo apt-get update
           sudo apt-get install -y libtinfo5 libncurses5
           sudo rm -f /etc/apt/sources.list.d/jammy.list
+
           sudo apt-get update
-          sudo apt-get install -y fakeroot perl curl xz-utils unzip python3 git build-essential rsync zlib1g-dev libxml2 libxml2-dev libedit2
+          sudo apt-get install -y fakeroot perl curl xz-utils unzip zstd python3 git build-essential rsync zlib1g-dev libxml2 libxml2-dev libedit2
 
       - name: Setup Theos, Toolchain, SDK & Cephei
         run: |
-          # 使用 Theos 官方安装脚本配置新版 Linux iOS 交叉编译工具链
+          # 使用 Theos 官方脚本自动安装适配 iOS 16.5 SDK 的现代 Linux 交叉编译工具链
           set +o pipefail
           (yes "" || true) | bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
           set -o pipefail
@@ -37,19 +38,19 @@ jobs:
             sudo chmod +x /usr/local/bin/ldid
           fi
 
-          # 验证 clang 可正常执行
+          # 验证工具链 clang 可直接正常运行
           CLANG_BIN=$(find "$THEOS/toolchain" \( -type f -o -type l \) -name "clang" | head -n 1)
           echo "Using clang: $CLANG_BIN"
           "$CLANG_BIN" --version
 
-          # 确保 iPhoneOS16.5.sdk 存在
+          # 确保 iPhoneOS16.5.sdk 就绪
           mkdir -p "$THEOS/sdks" "$THEOS/lib" "$THEOS/include/Cephei" "$THEOS/include/CepheiPrefs" "$THEOS/include/CepheiUI"
           if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
             curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o /tmp/sdk.tar.xz
             tar -xf /tmp/sdk.tar.xz -C "$THEOS/sdks"
           fi
 
-          # 拉取 Cephei 三个框架与头文件（遍历所有 releases 防止 latest 无二进制附件）
+          # 拉取 Cephei 三个框架与头文件
           python3 - << 'PY'
           import json, urllib.request, subprocess, os, shutil, glob
 
