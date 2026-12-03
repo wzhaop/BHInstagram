@@ -6,7 +6,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     env:
       THEOS: /home/runner/theos
     steps:
@@ -16,11 +16,15 @@ jobs:
       - name: Setup Theos, Linux Toolchain, SDK & Cephei
         run: |
           sudo apt-get update
-          sudo apt-get install -y fakeroot perl curl xz-utils unzip python3 git build-essential zlib1g-dev clang lld llvm libtinfo6 libxml2-dev
+          sudo apt-get install -y fakeroot perl curl xz-utils unzip python3 git build-essential zlib1g-dev libxml2 libxml2-dev libtinfo6 libedit2
 
           # 补齐旧版 clang 依赖的 libtinfo.so.5 软链接
           sudo ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5
           sudo ldconfig
+
+          # 安装 Linux 版 ldid（用于编译末尾签名 dylib）
+          sudo curl -fsSL https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64 -o /usr/local/bin/ldid
+          sudo chmod +x /usr/local/bin/ldid
 
           git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
 
@@ -34,10 +38,7 @@ jobs:
             rm -rf "$THEOS/toolchain/linux/iphone"
             mv "$TC_ROOT" "$THEOS/toolchain/linux/iphone"
           fi
-          mkdir -p "$THEOS/toolchain/linux/iphone/bin"
-          [ -e "$THEOS/toolchain/linux/iphone/bin/clang" ] || ln -sf "$(which clang)" "$THEOS/toolchain/linux/iphone/bin/clang"
-          [ -e "$THEOS/toolchain/linux/iphone/bin/clang++" ] || ln -sf "$(which clang++)" "$THEOS/toolchain/linux/iphone/bin/clang++"
-          [ -e "$THEOS/toolchain/linux/iphone/bin/ld64.lld" ] || ln -sf "$(which ld64.lld)" "$THEOS/toolchain/linux/iphone/bin/ld64.lld"
+          "$THEOS/toolchain/linux/iphone/bin/clang" --version
 
           # 下载 iOS 16.5 SDK
           curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o /tmp/sdk.tar.xz
