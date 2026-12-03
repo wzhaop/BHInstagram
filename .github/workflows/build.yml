@@ -16,17 +16,20 @@ jobs:
       - name: Setup Theos, Linux Toolchain, SDK & Cephei
         run: |
           sudo apt-get update
-          sudo apt-get install -y fakeroot perl curl xz-utils unzip python3 git build-essential zlib1g-dev
-          set +o pipefail
-          yes "" | bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
-          set -o pipefail
+          sudo apt-get install -y fakeroot perl curl xz-utils unzip python3 git build-essential zlib1g-dev clang lld llvm libtinfo6 libxml2-dev libxml2t64
 
-          mkdir -p "$THEOS/sdks" "$THEOS/lib" "$THEOS/include/Cephei" "$THEOS/include/CepheiPrefs" "$THEOS/include/CepheiUI"
-          if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
-            curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o /tmp/sdk.tar.xz
-            tar -xf /tmp/sdk.tar.xz -C "$THEOS/sdks"
-          fi
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
 
+          # 下载 Linux iOS 交叉编译工具链与 iOS 16.5 SDK
+          mkdir -p "$THEOS/toolchain/linux/iphone" "$THEOS/sdks"
+          curl -fsSL https://github.com/sbingner/llvm-project/releases/latest/download/linux-ios-arm64e-clang-toolchain.tar.lzma -o /tmp/toolchain.tar.lzma
+          tar --lzma -xf /tmp/toolchain.tar.lzma -C "$THEOS/toolchain/linux/iphone"
+
+          curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o /tmp/sdk.tar.xz
+          tar -xf /tmp/sdk.tar.xz -C "$THEOS/sdks"
+
+          # 拉取 Cephei 框架与头文件
+          mkdir -p "$THEOS/lib" "$THEOS/include/Cephei" "$THEOS/include/CepheiPrefs" "$THEOS/include/CepheiUI"
           python3 - << 'PY'
           import json, urllib.request, subprocess, os, shutil, glob
 
