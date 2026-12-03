@@ -1,0 +1,89 @@
+name: Build BHInsta
+
+on:
+  push:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: macos-latest
+    env:
+      THEOS: /tmp/theos
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install tools
+        run: brew install ldid dpkg
+
+      - name: Setup Theos, SDK & Cephei
+        run: |
+          git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
+          mkdir -p "$THEOS/sdks" "$THEOS/lib" "$THEOS/include/Cephei" "$THEOS/include/CepheiPrefs" "$THEOS/include/CepheiUI"
+
+          # 下载 iOS 16.5 SDK
+          curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o /tmp/sdk.tar.xz
+          tar -xf /tmp/sdk.tar.xz -C "$THEOS/sdks"
+
+          # 自动拉取 Cephei 框架与头文件
+          python3 - << 'PY'
+          import json, urllib.request, subprocess, os, shutil, glob
+
+          req = urllib.request.Request(
+              "https://api.github.com/repos/hbang/libcephei/releases/latest",
+              headers={"User-Agent": "gh-actions"}
+          )
+          rel = json.loads(urllib.request.urlopen(req).read().decode())
+          assets = rel.get("assets", [])
+
+          theos_zip = next((a["browser_download_url"] for a in assets if a["name"].endswith(".zip") and "theos" in a["name"].lower()), None)
+          deb_url = next((a["browser_download_url"] for a in assets if a["name"].endswith("iphoneos-arm.deb")), None) or \
+                    next((a["browser_download_url"] for a in assets if a["name"].endswith(".deb")), None)
+
+          os.makedirs("/tmp/cephei_ext", exist_ok=True)
+          if theos_zip:
+              urllib.request.urlretrieve(theos_zip, "/tmp/cephei.zip")
+              subprocess.check_call(["unzip", "-q", "/tmp/cephei.zip", "-d", "/tmp/cephei_ext"])
+          elif deb_url:
+              urllib.request.urlretrieve(deb_url, "/tmp/cephei.deb")
+              subprocess.check_call(["dpkg-deb", "-x", "/tmp/cephei.deb", "/tmp/cephei_ext"])
+
+          theos = os.environ["THEOS"]
+          for fw in ("Cephei.framework", "CepheiPrefs.framework", "CepheiUI.framework"):
+              matches = glob.glob(f"/tmp/cephei_ext/**/{fw}", recursive=True)
+              if matches:
+                  dst = os.path.join(theos, "lib", fw)
+                  if os.path.exists(dst):
+                      shutil.rmtree(dst)
+                  shutil.copytree(matches[0], dst, symlinks=True)
+
+          # 若框架内缺少 Headers，从 libcephei 源码补齐
+          need_hdrs = any(not glob.glob(os.path.join(theos, "lib", fw, "Headers", "*.h")) for fw in ("Cephei.framework", "CepheiPrefs.framework", "CepheiUI.framework"))
+          if need_hdrs:
+              subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/hbang/libcephei.git", "/tmp/libcephei"])
+              for root, _, files in os.walk("/tmp/libcephei"):
+                  for f in files:
+                      if not f.endswith(".h"):
+                          continue
+                      src_h = os.path.join(root, f)
+                      low = root.lower()
+                      if "pref" in low:
+                          target = "CepheiPrefs"
+                      elif "/ui" in low or "cepheiui" in low:
+                          target = "CepheiUI"
+                      else:
+                          target = "Cephei"
+                      for d in (os.path.join(theos, "lib", f"{target}.framework", "Headers"), os.path.join(theos, "include", target)):
+                          os.makedirs(d, exist_ok=True)
+                          shutil.copy2(src_h, os.path.join(d, f))
+          PY
+
+      - name: Build BHInsta.dylib
+        run: |
+          make TARGET=iphone:clang:16.5:14.0 ARCHS=arm64 FINALPACKAGE=1
+
+      - name: Upload BHInsta.dylib
+        uses: actions/upload-artifact@v4
+        with:
+          name: BHInsta-dylib
+          path: .theos/obj/BHInsta.dylib
