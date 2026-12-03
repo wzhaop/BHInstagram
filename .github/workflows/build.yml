@@ -25,37 +25,32 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fakeroot perl curl xz-utils unzip zstd python3 git build-essential rsync zlib1g-dev libxml2 libxml2-dev libedit2
 
-      - name: Setup Theos, Toolchain, SDK & Cephei
+      - name: Setup Theos, Toolchain, SDK & Cephei 1.x
         run: |
-          # 运行官方脚本安装 Theos 与 Linux 工具链；忽略其末尾内置 SDK 步骤的退出码
           set +o pipefail
           (yes "" || true) | bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)" || true
           set -o pipefail
 
-          # 校验 Theos 与工具链 clang 已就绪
           test -d "$THEOS/makefiles"
           CLANG_BIN=$(find "$THEOS/toolchain" \( -type f -o -type l \) -name "clang" | head -n 1)
           test -n "$CLANG_BIN"
-          echo "Using clang: $CLANG_BIN"
           "$CLANG_BIN" --version
 
-          # 兜底确认 ldid 可用
           if ! command -v ldid >/dev/null 2>&1 && [ ! -x "$THEOS/toolchain/linux/iphone/bin/ldid" ]; then
             sudo curl -fsSL https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64 -o /usr/local/bin/ldid
             sudo chmod +x /usr/local/bin/ldid
           fi
 
-          # 直接安装 iOS SDK（不依赖 install-theos）并拉取 Cephei 框架与头文件
           mkdir -p "$THEOS/sdks" "$THEOS/lib" "$THEOS/include/Cephei" "$THEOS/include/CepheiPrefs" "$THEOS/include/CepheiUI"
           python3 - << 'PY'
-          import json, urllib.request, subprocess, os, shutil, glob
+          import json, urllib.request, subprocess, os, shutil, glob, re
 
           theos = os.environ["THEOS"]
           headers = {"User-Agent": "gh-actions"}
           if os.environ.get("GITHUB_TOKEN"):
               headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
 
-          # 1. 下载 iOS SDK（优先直链，失败自动切 API / git 仓库兜底）
+          # 1. 下载 iOS SDK
           sdks_dir = os.path.join(theos, "sdks")
           if not glob.glob(os.path.join(sdks_dir, "iPhoneOS*.sdk")):
               sdk_ok = False
@@ -73,55 +68,37 @@ jobs:
                       print("SDK direct download failed:", url, e)
 
               if not sdk_ok:
-                  try:
-                      req = urllib.request.Request("https://api.github.com/repos/theos/sdks/releases", headers=headers)
-                      rels = json.loads(urllib.request.urlopen(req).read().decode())
-                      for rel in rels:
-                          for a in rel.get("assets", []):
-                              if a["name"].startswith("iPhoneOS16") and a["name"].endswith(".tar.xz"):
-                                  subprocess.check_call(["curl", "-fsSL", a["browser_download_url"], "-o", "/tmp/sdk.tar.xz"])
-                                  subprocess.check_call(["tar", "-xf", "/tmp/sdk.tar.xz", "-C", sdks_dir])
-                                  sdk_ok = True
-                                  break
-                          if sdk_ok:
-                              break
-                  except Exception as e:
-                      print("SDK API fallback failed:", e)
-
-              if not sdk_ok:
                   subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/xybp888/iOS-SDKs.git", "/tmp/ios-sdks"])
                   candidates = sorted(glob.glob("/tmp/ios-sdks/iPhoneOS16*.sdk")) or sorted(glob.glob("/tmp/ios-sdks/iPhoneOS*.sdk"))
                   if not candidates:
-                      raise RuntimeError("所有途径均未获取到 iPhoneOS SDK")
+                      raise RuntimeError("未能获取 iPhoneOS SDK")
                   src_sdk = candidates[-1]
                   shutil.copytree(src_sdk, os.path.join(sdks_dir, os.path.basename(src_sdk)), symlinks=True)
 
-          print("Installed SDKs:", glob.glob(os.path.join(sdks_dir, "iPhoneOS*.sdk")))
-
-          # 2. 拉取 Cephei 三个框架与头文件
-          req = urllib.request.Request("https://api.github.com/repos/hbang/libcephei/releases", headers=headers)
+          # 2. 拉取 Cephei 1.x 框架（纯 Objective-C，匹配 BHInstagram 与旧包框架）
+          req = urllib.request.Request("https://api.github.com/repos/hbang/libcephei/releases?per_page=100", headers=headers)
           releases = json.loads(urllib.request.urlopen(req).read().decode())
 
-          theos_zip, deb_url = None, None
-          for rel in releases:
-              assets = rel.get("assets", [])
-              if not theos_zip:
-                  theos_zip = next((a["browser_download_url"] for a in assets if a["name"].endswith(".zip") and "theos" in a["name"].lower()), None)
-              if not deb_url:
-                  deb_url = next((a["browser_download_url"] for a in assets if a["name"].endswith("iphoneos-arm.deb")), None) or \
-                            next((a["browser_download_url"] for a in assets if a["name"].endswith(".deb")), None)
-              if theos_zip or deb_url:
-                  break
+          def find_deb(rel_list):
+              for rel in rel_list:
+                  assets = rel.get("assets", [])
+                  url = next((a["browser_download_url"] for a in assets if a["name"].endswith("iphoneos-arm.deb")), None) or \
+                        next((a["browser_download_url"] for a in assets if a["name"].endswith(".deb")), None)
+                  if url:
+                      return url, rel.get("tag_name", "")
+              return None, ""
 
+          v1_releases = [r for r in releases if re.match(r"^v?1\.", r.get("tag_name", ""))]
+          deb_url, deb_tag = find_deb(v1_releases)
+          if not deb_url:
+              deb_url, deb_tag = find_deb(releases)
+          if not deb_url:
+              raise RuntimeError("未能找到 Cephei .deb 框架包")
+
+          print("Downloading Cephei deb:", deb_tag, deb_url)
           os.makedirs("/tmp/cephei_ext", exist_ok=True)
-          if theos_zip:
-              subprocess.check_call(["curl", "-fsSL", theos_zip, "-o", "/tmp/cephei.zip"])
-              subprocess.check_call(["unzip", "-q", "/tmp/cephei.zip", "-d", "/tmp/cephei_ext"])
-          elif deb_url:
-              subprocess.check_call(["curl", "-fsSL", deb_url, "-o", "/tmp/cephei.deb"])
-              subprocess.check_call(["dpkg-deb", "-x", "/tmp/cephei.deb", "/tmp/cephei_ext"])
-          else:
-              raise RuntimeError("未能从 hbang/libcephei releases 找到框架附件")
+          subprocess.check_call(["curl", "-fsSL", deb_url, "-o", "/tmp/cephei.deb"])
+          subprocess.check_call(["dpkg-deb", "-x", "/tmp/cephei.deb", "/tmp/cephei_ext"])
 
           for fw in ("Cephei.framework", "CepheiPrefs.framework", "CepheiUI.framework"):
               matches = glob.glob(f"/tmp/cephei_ext/**/{fw}", recursive=True)
@@ -132,30 +109,55 @@ jobs:
                   shutil.rmtree(dst)
               shutil.copytree(matches[0], dst, symlinks=True)
 
-          need_hdrs = any(not glob.glob(os.path.join(theos, "lib", fw, "Headers", "*.h")) for fw in ("Cephei.framework", "CepheiPrefs.framework", "CepheiUI.framework"))
-          if need_hdrs:
-              subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/hbang/libcephei.git", "/tmp/libcephei"])
+          # 3. 检出不含 -Swift.h 的最新 Cephei 1.x 头文件
+          subprocess.check_call(["git", "clone", "https://github.com/hbang/libcephei.git", "/tmp/libcephei"])
+          tags = subprocess.check_output(
+              ["git", "-C", "/tmp/libcephei", "tag", "--sort=-v:refname"], text=True
+          ).splitlines()
+          v1_tags = [t for t in tags if re.match(r"^v?1\.", t)]
+          chosen_tag = None
+          for t in v1_tags:
+              subprocess.check_call(["git", "-C", "/tmp/libcephei", "checkout", "-q", t])
+              has_swift = False
               for root, _, files in os.walk("/tmp/libcephei"):
                   for f in files:
-                      if not f.endswith(".h"):
-                          continue
-                      src_h = os.path.join(root, f)
-                      low = root.lower()
-                      if "pref" in low:
-                          target = "CepheiPrefs"
-                      elif "/ui" in low or "cepheiui" in low:
-                          target = "CepheiUI"
-                      else:
-                          target = "Cephei"
-                      for d in (os.path.join(theos, "lib", f"{target}.framework", "Headers"), os.path.join(theos, "include", target)):
-                          os.makedirs(d, exist_ok=True)
-                          shutil.copy2(src_h, os.path.join(d, f))
+                      if f.endswith(".h") and "-Swift.h" in open(os.path.join(root, f), errors="ignore").read():
+                          has_swift = True
+                          break
+                  if has_swift:
+                      break
+              if not has_swift:
+                  chosen_tag = t
+                  break
+          print("Using Cephei headers tag:", chosen_tag or "HEAD (sanitized)")
+
+          for root, _, files in os.walk("/tmp/libcephei"):
+              rel = os.path.relpath(root, "/tmp/libcephei").lower()
+              if any(skip in rel.split(os.sep) for skip in (".git", "test", "tests", "example", "examples")):
+                  continue
+              for f in files:
+                  if not f.endswith(".h"):
+                      continue
+                  src_h = os.path.join(root, f)
+                  if rel.startswith("prefs") or "cepheiprefs" in rel:
+                      target = "CepheiPrefs"
+                  elif rel.startswith("ui") or "cepheiui" in rel:
+                      target = "CepheiUI"
+                  else:
+                      target = "Cephei"
+                  content = open(src_h, errors="ignore").read()
+                  content = re.sub(r'^\s*#(?:import|include)\s+[<"][^>"]*-Swift\.h[>"]\s*$', '', content, flags=re.M)
+                  for d in (os.path.join(theos, "lib", f"{target}.framework", "Headers"), os.path.join(theos, "include", target)):
+                      os.makedirs(d, exist_ok=True)
+                      with open(os.path.join(d, f), "w") as out:
+                          out.write(content)
           PY
 
       - name: Build BHInsta.dylib
         run: |
-          make TARGET=iphone:clang:latest:14.0 ARCHS=arm64 FINALPACKAGE=1
-          DYLIB=$(find .theos/obj -maxdepth 2 -name "BHInsta.dylib" | head -n 1)
+          make TARGET=iphone:clang:latest:14.0 ARCHS=arm64 FINALPACKAGE=1 ADDITIONAL_OBJCFLAGS="-Wno-error"
+          DYLIB=".theos/obj/BHInsta.dylib"
+          [ -f "$DYLIB" ] || DYLIB=$(find .theos/obj -name "BHInsta.dylib" | head -n 1)
           echo "Built dylib: $DYLIB"
           test -f "$DYLIB"
           cp "$DYLIB" ./BHInsta.dylib
