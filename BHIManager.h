@@ -22,4 +22,6 @@
 + (void)cleanCache;
 + (BOOL)isEmpty:(NSURL *)url;
 + (NSString *)getDownloadingPersent:(float)per;
++ (BOOL)hideReelsTab;
++ (BOOL)hideDMTab;
 @end

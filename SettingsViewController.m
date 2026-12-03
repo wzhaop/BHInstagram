@@ -95,6 +95,8 @@
         PSSpecifier *developer = [self newSectionWithTitle:@"Developer" footer:nil];
 
         PSSpecifier *hideAds = [self newSwitchCellWithTitle:@"Hide Ads" detailTitle:@"Remove all Ads from Instagram app" key:@"hide_ads" defaultValue:true changeAction:nil];
+        PSSpecifier *hideReelsTabSpec = [self newSwitchCellWithTitle:@"Hide Reels Tab" detailTitle:@"Hide Reels icon from bottom tab bar (restart required)" key:@"hide_reels_tab" defaultValue:false changeAction:@selector(switchAction)];
+        PSSpecifier *hideDMTabSpec = [self newSwitchCellWithTitle:@"Hide Direct Tab" detailTitle:@"Hide Direct Messages icon from bottom tab bar (restart required)" key:@"hide_dm_tab" defaultValue:false changeAction:@selector(switchAction)];
         PSSpecifier *noSuggestedPost = [self newSwitchCellWithTitle:@"No suggested post" detailTitle:@"Remove suggested posts from the feed" key:@"no_suggested_post" defaultValue:false changeAction:nil];
         PSSpecifier *showLikeCount = [self newSwitchCellWithTitle:@"Show Like count" detailTitle:@"Show like count in the post" key:@"show_like_count" defaultValue:true changeAction:nil];
         PSSpecifier *likeConfirmation = [self newSwitchCellWithTitle:@"Confirm like" detailTitle:@"Show alert when you click the like button to confirm the like" key:@"like_confirm" defaultValue:false changeAction:nil];
@@ -121,6 +123,8 @@
 
             feedSection, // 1
             hideAds,
+        hideReelsTabSpec,
+        hideDMTabSpec,
             noSuggestedPost,
             showLikeCount,
             likeConfirmation,

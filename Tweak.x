@@ -1,5 +1,42 @@
 #import "InstagramHeaders.h"
 #import <substrate.h>
+#import <objc/runtime.h>
+
+@interface NSObject (BH457Compat)
+- (id)imageURLForWidth:(CGFloat)width;
+- (NSArray *)carouselMedia;
+- (NSArray *)videoVersions;
+- (NSURL *)videoURLForCurrentNetworkConditions;
+- (id)hdProfilePicUrlInfo;
+- (NSURL *)profilePicURL;
+- (NSURL *)profilePicUrl;
+@end
+
+@interface _TtC19IGProfileNavigation34IGProfileNavigationItemsController : NSObject
+@end
+
+@interface _TtC17IGDogfoodingFirst41DogfoodingProductionLockoutViewController : UIViewController
+@end
+
+static id bh_safeValueForKey(id obj, NSString *key) {
+    if (!obj || !key) return nil;
+    @try {
+        return [obj valueForKey:key];
+    } @catch (NSException *e) {
+        return nil;
+    }
+}
+
+static NSURL *bh_extractURL(id obj) {
+    if (!obj) return nil;
+    if ([obj isKindOfClass:[NSURL class]]) return (NSURL *)obj;
+    if ([obj isKindOfClass:[NSString class]]) return [NSURL URLWithString:(NSString *)obj];
+    id inner = bh_safeValueForKey(obj, @"url");
+    if ([inner isKindOfClass:[NSURL class]]) return (NSURL *)inner;
+    if ([inner isKindOfClass:[NSString class]]) return [NSURL URLWithString:(NSString *)inner];
+    return nil;
+}
+
 
 static BOOL shouldBeSeen = false;
 static JGProgressHUD *hud;
@@ -23,101 +60,85 @@ static UIAlertController * _Nonnull showDownloadMediaAlert(IGMedia *media,
                                                            NSInteger currentMediaIndex) {
     hud = [JGProgressHUD progressHUDWithStyle:JGProgressHUDStyleDark];
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"BHInsta, Hi" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
-    
-    if (media.items.count > 1) {
-        if (currentMediaIndex >= 0 && currentMediaIndex < media.items.count) {
-            id object = media.items[currentMediaIndex];
-            if (![object isKindOfClass:%c(IGPostItem)]) return nil;
-            IGPostItem *postItem = object;
-            if (postItem.mediaType == 1) {
-                IGPhoto *photo = postItem.photo;
-                if (![photo valueForKey:@"_originalImageVersions"]) return nil;
-                NSArray *originalImageVersions = [photo valueForKey:@"_originalImageVersions"];
-                for (id imageVersion in originalImageVersions) {
-                    if (![imageVersion isKindOfClass:%c(IGImageURL)]) return nil;
-                    IGImageURL *imageURL = imageVersion;
-                    fileExtension = @"png";
-                    CGFloat width = imageURL.width;
-                    CGFloat height = imageURL.height;
-                    
-                    [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Download photo - %dx%d",
-                                                                     (int)width,
-                                                                     (int)height] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                        BHDownload *dwManager = [[BHDownload alloc] init];
-                        [dwManager downloadFileWithURL:imageURL.url];
-                        [dwManager setDelegate:delegate];
-                        hud.textLabel.text = @"Downloading";
-                        [hud showInView:topMostController().view];
-                    }]];
-                }
-            }
-            if (postItem.mediaType == 2) {
-                IGVideo *video = postItem.video;
-                if (![video valueForKey:@"_videoVersionDictionaries"]) return nil;
-                NSArray *videoVersionDictionaries = [video valueForKey:@"_videoVersionDictionaries"];
-                for (NSDictionary *videoVersion in videoVersionDictionaries) {
-                    fileExtension = @"mp4";
-                    NSInteger width = [videoVersion[@"width"] integerValue];
-                    NSInteger height = [videoVersion[@"height"] integerValue];
-                    NSURL *url = [NSURL URLWithString:videoVersion[@"url"]];
-                    
-                    [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Download video - %ldx%ld",
-                                                                     (long)width,
-                                                                     (long)height] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                        BHDownload *dwManager = [[BHDownload alloc] init];
-                        [dwManager downloadFileWithURL:url];
-                        [dwManager setDelegate:delegate];
-                        hud.textLabel.text = @"Downloading";
-                        [hud showInView:topMostController().view];
-                    }]];
-                }
-            }
+    if (!media) {
+        [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+        return alert;
+    }
+
+    id targetItem = media;
+    NSArray *items = ([media respondsToSelector:@selector(items)] ? media.items : nil);
+    if (!items.count && [media respondsToSelector:@selector(carouselMedia)]) {
+        items = [media carouselMedia];
+    }
+    if (items.count > 1) {
+        NSInteger idx = (currentMediaIndex >= 0 && currentMediaIndex < (NSInteger)items.count) ? currentMediaIndex : 0;
+        targetItem = items[idx];
+    } else if (items.count == 1) {
+        BOOL hasDirect = (([media respondsToSelector:@selector(video)] && media.video) ||
+                          ([media respondsToSelector:@selector(photo)] && media.photo));
+        if (!hasDirect) targetItem = items[0];
+    }
+
+    IGVideo *video = ([targetItem respondsToSelector:@selector(video)] ? [targetItem video] : nil);
+    IGPhoto *photo = ([targetItem respondsToSelector:@selector(photo)] ? [targetItem photo] : nil);
+    NSMutableSet *seenURLs = [NSMutableSet set];
+
+    void (^addDownloadAction)(NSString *, NSURL *, NSString *) = ^(NSString *title, NSURL *url, NSString *ext) {
+        if (!url || !url.absoluteString.length || [seenURLs containsObject:url.absoluteString]) return;
+        [seenURLs addObject:url.absoluteString];
+        [alert addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            fileExtension = ext;
+            BHDownload *dwManager = [[BHDownload alloc] init];
+            [dwManager downloadFileWithURL:url];
+            [dwManager setDelegate:delegate];
+            hud.textLabel.text = @"Downloading";
+            [hud showInView:topMostController().view];
+        }]];
+    };
+
+    if (video) {
+        NSArray *videoVersions = bh_safeValueForKey(video, @"_videoVersionDictionaries");
+        if (!videoVersions.count && [video respondsToSelector:@selector(videoVersions)]) {
+            videoVersions = [video videoVersions];
         }
-    } else {
-        if ([media isPhotoMedia]) {
-            IGPhoto *photo = media.photo;
-            if (![photo valueForKey:@"_originalImageVersions"]) return nil;
-            NSArray *originalImageVersions = [photo valueForKey:@"_originalImageVersions"];
-            for (id imageVersion in originalImageVersions) {
-                if (![imageVersion isKindOfClass:%c(IGImageURL)]) return nil;
-                IGImageURL *imageURL = imageVersion;
-                fileExtension = @"png";
-                CGFloat width = imageURL.width;
-                CGFloat height = imageURL.height;
-                
-                [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Download photo - %dx%d",
-                                                                 (int)width,
-                                                                 (int)height] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                    BHDownload *dwManager = [[BHDownload alloc] init];
-                    [dwManager downloadFileWithURL:imageURL.url];
-                    [dwManager setDelegate:delegate];
-                    hud.textLabel.text = @"Downloading";
-                    [hud showInView:topMostController().view];
-                }]];
-            }
-        } else {
-            IGVideo *video = media.video;
-            if (![video valueForKey:@"_videoVersionDictionaries"]) return nil;
-            NSArray *videoVersionDictionaries = [video valueForKey:@"_videoVersionDictionaries"];
-            for (NSDictionary *videoVersion in videoVersionDictionaries) {
-                fileExtension = @"mp4";
-                NSInteger width = [videoVersion[@"width"] integerValue];
-                NSInteger height = [videoVersion[@"height"] integerValue];
-                NSURL *url = [NSURL URLWithString:videoVersion[@"url"]];
-                
-                [alert addAction:[UIAlertAction actionWithTitle:[NSString stringWithFormat:@"Download video - %ldx%ld",
-                                                                 (long)width,
-                                                                 (long)height] style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-                    BHDownload *dwManager = [[BHDownload alloc] init];
-                    [dwManager downloadFileWithURL:url];
-                    [dwManager setDelegate:delegate];
-                    hud.textLabel.text = @"Downloading";
-                    [hud showInView:topMostController().view];
-                }]];
+        for (id v in videoVersions) {
+            NSURL *url = bh_extractURL(v);
+            NSInteger w = [bh_safeValueForKey(v, @"width") integerValue];
+            NSInteger h = [bh_safeValueForKey(v, @"height") integerValue];
+            NSString *title = (w > 0 && h > 0)
+                ? [NSString stringWithFormat:@"Download video - %ldx%ld", (long)w, (long)h]
+                : @"Download video";
+            addDownloadAction(title, url, @"mp4");
+        }
+        if (seenURLs.count == 0 && [video respondsToSelector:@selector(videoURLForCurrentNetworkConditions)]) {
+            addDownloadAction(@"Download video (HD)", bh_extractURL([video videoURLForCurrentNetworkConditions]), @"mp4");
+        }
+        if (seenURLs.count == 0 && [video respondsToSelector:@selector(allVideoURLs)]) {
+            for (id u in [video allVideoURLs]) {
+                addDownloadAction(@"Download video", bh_extractURL(u), @"mp4");
             }
         }
     }
-    
+
+    if (photo && (!video || seenURLs.count == 0)) {
+        NSArray *imgVersions = bh_safeValueForKey(photo, @"_originalImageVersions");
+        if (!imgVersions.count) {
+            imgVersions = bh_safeValueForKey(photo, @"_imageVersions");
+        }
+        for (id iv in imgVersions) {
+            NSURL *url = bh_extractURL(iv);
+            NSInteger w = [bh_safeValueForKey(iv, @"width") integerValue];
+            NSInteger h = [bh_safeValueForKey(iv, @"height") integerValue];
+            NSString *title = (w > 0 && h > 0)
+                ? [NSString stringWithFormat:@"Download photo - %ldx%ld", (long)w, (long)h]
+                : @"Download photo";
+            addDownloadAction(title, url, @"png");
+        }
+        if (seenURLs.count == 0 && [photo respondsToSelector:@selector(imageURLForWidth:)]) {
+            addDownloadAction(@"Download photo (HD)", bh_extractURL([photo imageURLForWidth:4096.0]), @"png");
+        }
+    }
+
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     return alert;
 }
@@ -127,7 +148,18 @@ static UIAlertController * _Nonnull showDownloadProfilePictureImage(IGUser *user
     UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"BHInsta, Hi" message:nil preferredStyle:UIAlertControllerStyleActionSheet];
     
     [alert addAction:[UIAlertAction actionWithTitle:@"Download profile picture" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
-        NSURL *url = [user HDProfilePicURL];
+        NSURL *url = nil;
+        if ([user respondsToSelector:@selector(hdProfilePicUrlInfo)]) {
+            url = bh_extractURL([user hdProfilePicUrlInfo]);
+        }
+        if (!url && [user respondsToSelector:@selector(profilePicURL)]) {
+            url = bh_extractURL([user profilePicURL]);
+        }
+        if (!url && [user respondsToSelector:@selector(profilePicUrl)]) {
+            url = bh_extractURL([user profilePicUrl]);
+        }
+        if (!url) return;
+        fileExtension = @"png";
         BHDownload *dwManager = [[BHDownload alloc] init];
         [dwManager downloadFileWithURL:url];
         [dwManager setDelegate:delegate];
@@ -1041,3 +1073,88 @@ static BOOL isAuthenticationShowed = FALSE;
     
     %init;
 }
+
+// === 457 适配补丁：恢复“我的”页面右上角 BH 设置入口 ===
+%hook _TtC19IGProfileNavigation34IGProfileNavigationItemsController
+- (void)onSideTrayButton {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:nil message:@"Which settings you want?" preferredStyle:UIAlertControllerStyleActionSheet];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Instagram settings" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        %orig;
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"BHInstagram settings" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        UINavigationController *navVC = [[UINavigationController alloc] initWithRootViewController:[[SettingsViewController alloc] init]];
+        [topMostController() presentViewController:navVC animated:YES completion:nil];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
+    [topMostController() presentViewController:alert animated:YES completion:nil];
+}
+%end
+
+// === 457 适配补丁：屏蔽 Beta/TestFlight 过期更新拦截页 ===
+%hook UIViewController
+- (void)presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
+    if (viewControllerToPresent) {
+        NSString *clsName = NSStringFromClass([viewControllerToPresent class]);
+        if ([clsName containsString:@"DogfoodingProductionLockout"] || [clsName containsString:@"DogfoodingLockout"]) {
+            if (completion) completion();
+            return;
+        }
+        if ([viewControllerToPresent isKindOfClass:[UINavigationController class]]) {
+            UIViewController *topVC = [(UINavigationController *)viewControllerToPresent topViewController];
+            NSString *topName = topVC ? NSStringFromClass([topVC class]) : @"";
+            if ([topName containsString:@"DogfoodingProductionLockout"] || [topName containsString:@"DogfoodingLockout"]) {
+                if (completion) completion();
+                return;
+            }
+        }
+    }
+    %orig;
+}
+%end
+
+%hook _TtC17IGDogfoodingFirst41DogfoodingProductionLockoutViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    [self dismissViewControllerAnimated:NO completion:nil];
+}
+%end
+
+
+// === 457 适配补丁：隐藏底部栏 Reels 与私信按钮 ===
+static NSArray<UIViewController *> *bh_filterTabViewControllers(NSArray<UIViewController *> *vcs) {
+    if (!vcs.count) return vcs;
+    BOOL hideReels = [BHIManager hideReelsTab];
+    BOOL hideDM = [BHIManager hideDMTab];
+    if (!hideReels && !hideDM) return vcs;
+
+    NSMutableArray<UIViewController *> *filtered = [NSMutableArray array];
+    NSUInteger total = vcs.count;
+    [vcs enumerateObjectsUsingBlock:^(UIViewController *vc, NSUInteger idx, BOOL *stop) {
+        NSString *ident = (vc.tabBarItem.accessibilityIdentifier ?: @"").lowercaseString;
+        NSString *clsName = NSStringFromClass([vc class]) ?: @"";
+        if ([vc isKindOfClass:[UINavigationController class]]) {
+            UIViewController *root = [(UINavigationController *)vc viewControllers].firstObject;
+            if (root) clsName = [clsName stringByAppendingFormat:@" %@", NSStringFromClass([root class])];
+        }
+        BOOL isReels = ([ident containsString:@"sundial"] || [ident containsString:@"reels"] ||
+                        [clsName containsString:@"Sundial"] || [clsName containsString:@"Reels"] ||
+                        (total == 5 && idx == 1));
+        BOOL isDM = ([ident containsString:@"direct"] || [ident containsString:@"inbox"] ||
+                     [clsName containsString:@"Direct"] ||
+                     (total == 5 && idx == 2));
+        if ((hideReels && isReels) || (hideDM && isDM)) {
+            return;
+        }
+        [filtered addObject:vc];
+    }];
+    return filtered.count > 0 ? [filtered copy] : vcs;
+}
+
+%hook IGTabBarController
+- (void)setViewControllers:(NSArray<UIViewController *> *)viewControllers animated:(BOOL)animated {
+    %orig(bh_filterTabViewControllers(viewControllers), animated);
+}
+- (void)setViewControllers:(NSArray<UIViewController *> *)viewControllers {
+    %orig(bh_filterTabViewControllers(viewControllers));
+}
+%end

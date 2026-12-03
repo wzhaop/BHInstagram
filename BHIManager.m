@@ -100,4 +100,10 @@
     NSNumber *number = [NSNumber numberWithFloat:per];
     return [numberFormatter stringFromNumber:number];
 }
++ (BOOL)hideReelsTab {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"hide_reels_tab"];
+}
++ (BOOL)hideDMTab {
+    return [[NSUserDefaults standardUserDefaults] boolForKey:@"hide_dm_tab"];
+}
 @end
