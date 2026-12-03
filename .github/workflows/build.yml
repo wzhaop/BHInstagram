@@ -18,6 +18,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y fakeroot perl curl xz-utils unzip python3 git build-essential zlib1g-dev clang lld llvm libtinfo6 libxml2-dev
 
+          # 补齐旧版 clang 依赖的 libtinfo.so.5 软链接
+          sudo ln -sf /usr/lib/x86_64-linux-gnu/libtinfo.so.6 /usr/lib/x86_64-linux-gnu/libtinfo.so.5
+          sudo ldconfig
+
           git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
 
           # 解压 Linux iOS 工具链并自动对齐 bin 目录
@@ -30,12 +34,10 @@ jobs:
             rm -rf "$THEOS/toolchain/linux/iphone"
             mv "$TC_ROOT" "$THEOS/toolchain/linux/iphone"
           fi
-          # 兜底确保 bin/clang 与 ldid 可用
           mkdir -p "$THEOS/toolchain/linux/iphone/bin"
           [ -e "$THEOS/toolchain/linux/iphone/bin/clang" ] || ln -sf "$(which clang)" "$THEOS/toolchain/linux/iphone/bin/clang"
           [ -e "$THEOS/toolchain/linux/iphone/bin/clang++" ] || ln -sf "$(which clang++)" "$THEOS/toolchain/linux/iphone/bin/clang++"
           [ -e "$THEOS/toolchain/linux/iphone/bin/ld64.lld" ] || ln -sf "$(which ld64.lld)" "$THEOS/toolchain/linux/iphone/bin/ld64.lld"
-          ls -la "$THEOS/toolchain/linux/iphone/bin/"
 
           # 下载 iOS 16.5 SDK
           curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o /tmp/sdk.tar.xz
