@@ -10,13 +10,13 @@ jobs:
     env:
       THEOS: /home/runner/theos
       DEBIAN_FRONTEND: noninteractive
+      GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
 
       - name: Install System Dependencies
         run: |
-          # 使用同机房的 Azure Ubuntu 镜像安装 jammy 的 libtinfo5/libncurses5，装完立即移除源
           echo "deb [signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] http://azure.archive.ubuntu.com/ubuntu jammy universe" | sudo tee /etc/apt/sources.list.d/jammy.list
           sudo apt-get update
           sudo apt-get install -y libtinfo5 libncurses5
@@ -27,36 +27,54 @@ jobs:
 
       - name: Setup Theos, Toolchain, SDK & Cephei
         run: |
-          # 使用 Theos 官方脚本自动安装适配 iOS 16.5 SDK 的现代 Linux 交叉编译工具链
+          # 为 api.github.com 请求自动附带 GITHUB_TOKEN，避免共享 IP 限流
+          mkdir -p /tmp/bin
+          cat << 'EOF' > /tmp/bin/curl
+          #!/bin/bash
+          for arg in "$@"; do
+            if [[ "$arg" == *"api.github.com"* ]]; then
+              exec /usr/bin/curl -H "Authorization: Bearer $GITHUB_TOKEN" "$@"
+            fi
+          done
+          exec /usr/bin/curl "$@"
+          EOF
+          chmod +x /tmp/bin/curl
+          export PATH="/tmp/bin:$PATH"
+
+          # 使用 Theos 官方脚本安装 Theos、Linux 工具链与 SDK
           set +o pipefail
           (yes "" || true) | bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
           set -o pipefail
 
           # 兜底确认 ldid 可用
           if ! command -v ldid >/dev/null 2>&1 && [ ! -x "$THEOS/toolchain/linux/iphone/bin/ldid" ]; then
-            sudo curl -fsSL https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64 -o /usr/local/bin/ldid
+            sudo /usr/bin/curl -fsSL https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64 -o /usr/local/bin/ldid
             sudo chmod +x /usr/local/bin/ldid
           fi
 
-          # 验证工具链 clang 可直接正常运行
+          # 验证工具链 clang 可正常运行
           CLANG_BIN=$(find "$THEOS/toolchain" \( -type f -o -type l \) -name "clang" | head -n 1)
           echo "Using clang: $CLANG_BIN"
           "$CLANG_BIN" --version
 
-          # 确保 iPhoneOS16.5.sdk 就绪
+          # 确保 iPhoneOS16.5.sdk 就绪（直接下载 release 附件，不走 API）
           mkdir -p "$THEOS/sdks" "$THEOS/lib" "$THEOS/include/Cephei" "$THEOS/include/CepheiPrefs" "$THEOS/include/CepheiUI"
           if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
-            curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o /tmp/sdk.tar.xz
+            /usr/bin/curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o /tmp/sdk.tar.xz
             tar -xf /tmp/sdk.tar.xz -C "$THEOS/sdks"
           fi
 
-          # 拉取 Cephei 三个框架与头文件
+          # 带 Token 拉取 Cephei 三个框架与头文件
           python3 - << 'PY'
           import json, urllib.request, subprocess, os, shutil, glob
 
+          headers = {"User-Agent": "gh-actions"}
+          if os.environ.get("GITHUB_TOKEN"):
+              headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
+
           req = urllib.request.Request(
               "https://api.github.com/repos/hbang/libcephei/releases",
-              headers={"User-Agent": "gh-actions"}
+              headers=headers
           )
           releases = json.loads(urllib.request.urlopen(req).read().decode())
 
