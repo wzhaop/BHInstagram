@@ -16,7 +16,7 @@ jobs:
       - name: Setup Theos, Linux Toolchain, SDK & Cephei
         run: |
           sudo apt-get update
-          sudo apt-get install -y fakeroot perl curl xz-utils unzip python3 git build-essential zlib1g-dev clang lld llvm libtinfo6 libxml2-dev libxml2t64
+          sudo apt-get install -y fakeroot perl curl xz-utils unzip python3 git build-essential zlib1g-dev clang lld llvm libtinfo6 libxml2-dev
 
           git clone --recursive --depth 1 https://github.com/theos/theos.git "$THEOS"
 
