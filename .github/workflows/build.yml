@@ -27,55 +27,79 @@ jobs:
 
       - name: Setup Theos, Toolchain, SDK & Cephei
         run: |
-          # 为 api.github.com 请求自动附带 GITHUB_TOKEN，避免共享 IP 限流
-          mkdir -p /tmp/bin
-          cat << 'EOF' > /tmp/bin/curl
-          #!/bin/bash
-          for arg in "$@"; do
-            if [[ "$arg" == *"api.github.com"* ]]; then
-              exec /usr/bin/curl -H "Authorization: Bearer $GITHUB_TOKEN" "$@"
-            fi
-          done
-          exec /usr/bin/curl "$@"
-          EOF
-          chmod +x /tmp/bin/curl
-          export PATH="/tmp/bin:$PATH"
-
-          # 使用 Theos 官方脚本安装 Theos、Linux 工具链与 SDK
+          # 运行官方脚本安装 Theos 与 Linux 工具链；忽略其末尾内置 SDK 步骤的退出码
           set +o pipefail
-          (yes "" || true) | bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)"
+          (yes "" || true) | bash -c "$(curl -fsSL https://raw.githubusercontent.com/theos/theos/master/bin/install-theos)" || true
           set -o pipefail
 
-          # 兜底确认 ldid 可用
-          if ! command -v ldid >/dev/null 2>&1 && [ ! -x "$THEOS/toolchain/linux/iphone/bin/ldid" ]; then
-            sudo /usr/bin/curl -fsSL https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64 -o /usr/local/bin/ldid
-            sudo chmod +x /usr/local/bin/ldid
-          fi
-
-          # 验证工具链 clang 可正常运行
+          # 校验 Theos 与工具链 clang 已就绪
+          test -d "$THEOS/makefiles"
           CLANG_BIN=$(find "$THEOS/toolchain" \( -type f -o -type l \) -name "clang" | head -n 1)
+          test -n "$CLANG_BIN"
           echo "Using clang: $CLANG_BIN"
           "$CLANG_BIN" --version
 
-          # 确保 iPhoneOS16.5.sdk 就绪（直接下载 release 附件，不走 API）
-          mkdir -p "$THEOS/sdks" "$THEOS/lib" "$THEOS/include/Cephei" "$THEOS/include/CepheiPrefs" "$THEOS/include/CepheiUI"
-          if [ ! -d "$THEOS/sdks/iPhoneOS16.5.sdk" ]; then
-            /usr/bin/curl -fsSL https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz -o /tmp/sdk.tar.xz
-            tar -xf /tmp/sdk.tar.xz -C "$THEOS/sdks"
+          # 兜底确认 ldid 可用
+          if ! command -v ldid >/dev/null 2>&1 && [ ! -x "$THEOS/toolchain/linux/iphone/bin/ldid" ]; then
+            sudo curl -fsSL https://github.com/ProcursusTeam/ldid/releases/latest/download/ldid_linux_x86_64 -o /usr/local/bin/ldid
+            sudo chmod +x /usr/local/bin/ldid
           fi
 
-          # 带 Token 拉取 Cephei 三个框架与头文件
+          # 直接安装 iOS SDK（不依赖 install-theos）并拉取 Cephei 框架与头文件
+          mkdir -p "$THEOS/sdks" "$THEOS/lib" "$THEOS/include/Cephei" "$THEOS/include/CepheiPrefs" "$THEOS/include/CepheiUI"
           python3 - << 'PY'
           import json, urllib.request, subprocess, os, shutil, glob
 
+          theos = os.environ["THEOS"]
           headers = {"User-Agent": "gh-actions"}
           if os.environ.get("GITHUB_TOKEN"):
               headers["Authorization"] = f"Bearer {os.environ['GITHUB_TOKEN']}"
 
-          req = urllib.request.Request(
-              "https://api.github.com/repos/hbang/libcephei/releases",
-              headers=headers
-          )
+          # 1. 下载 iOS SDK（优先直链，失败自动切 API / git 仓库兜底）
+          sdks_dir = os.path.join(theos, "sdks")
+          if not glob.glob(os.path.join(sdks_dir, "iPhoneOS*.sdk")):
+              sdk_ok = False
+              for url in (
+                  "https://github.com/theos/sdks/releases/latest/download/iPhoneOS16.5.sdk.tar.xz",
+                  "https://github.com/theos/sdks/releases/latest/download/iPhoneOS14.5.sdk.tar.xz",
+              ):
+                  try:
+                      subprocess.check_call(["curl", "-fsSL", url, "-o", "/tmp/sdk.tar.xz"])
+                      subprocess.check_call(["tar", "-xf", "/tmp/sdk.tar.xz", "-C", sdks_dir])
+                      if glob.glob(os.path.join(sdks_dir, "iPhoneOS*.sdk")):
+                          sdk_ok = True
+                          break
+                  except Exception as e:
+                      print("SDK direct download failed:", url, e)
+
+              if not sdk_ok:
+                  try:
+                      req = urllib.request.Request("https://api.github.com/repos/theos/sdks/releases", headers=headers)
+                      rels = json.loads(urllib.request.urlopen(req).read().decode())
+                      for rel in rels:
+                          for a in rel.get("assets", []):
+                              if a["name"].startswith("iPhoneOS16") and a["name"].endswith(".tar.xz"):
+                                  subprocess.check_call(["curl", "-fsSL", a["browser_download_url"], "-o", "/tmp/sdk.tar.xz"])
+                                  subprocess.check_call(["tar", "-xf", "/tmp/sdk.tar.xz", "-C", sdks_dir])
+                                  sdk_ok = True
+                                  break
+                          if sdk_ok:
+                              break
+                  except Exception as e:
+                      print("SDK API fallback failed:", e)
+
+              if not sdk_ok:
+                  subprocess.check_call(["git", "clone", "--depth", "1", "https://github.com/xybp888/iOS-SDKs.git", "/tmp/ios-sdks"])
+                  candidates = sorted(glob.glob("/tmp/ios-sdks/iPhoneOS16*.sdk")) or sorted(glob.glob("/tmp/ios-sdks/iPhoneOS*.sdk"))
+                  if not candidates:
+                      raise RuntimeError("所有途径均未获取到 iPhoneOS SDK")
+                  src_sdk = candidates[-1]
+                  shutil.copytree(src_sdk, os.path.join(sdks_dir, os.path.basename(src_sdk)), symlinks=True)
+
+          print("Installed SDKs:", glob.glob(os.path.join(sdks_dir, "iPhoneOS*.sdk")))
+
+          # 2. 拉取 Cephei 三个框架与头文件
+          req = urllib.request.Request("https://api.github.com/repos/hbang/libcephei/releases", headers=headers)
           releases = json.loads(urllib.request.urlopen(req).read().decode())
 
           theos_zip, deb_url = None, None
@@ -91,15 +115,14 @@ jobs:
 
           os.makedirs("/tmp/cephei_ext", exist_ok=True)
           if theos_zip:
-              urllib.request.urlretrieve(theos_zip, "/tmp/cephei.zip")
+              subprocess.check_call(["curl", "-fsSL", theos_zip, "-o", "/tmp/cephei.zip"])
               subprocess.check_call(["unzip", "-q", "/tmp/cephei.zip", "-d", "/tmp/cephei_ext"])
           elif deb_url:
-              urllib.request.urlretrieve(deb_url, "/tmp/cephei.deb")
+              subprocess.check_call(["curl", "-fsSL", deb_url, "-o", "/tmp/cephei.deb"])
               subprocess.check_call(["dpkg-deb", "-x", "/tmp/cephei.deb", "/tmp/cephei_ext"])
           else:
               raise RuntimeError("未能从 hbang/libcephei releases 找到框架附件")
 
-          theos = os.environ["THEOS"]
           for fw in ("Cephei.framework", "CepheiPrefs.framework", "CepheiUI.framework"):
               matches = glob.glob(f"/tmp/cephei_ext/**/{fw}", recursive=True)
               if not matches:
@@ -131,11 +154,15 @@ jobs:
 
       - name: Build BHInsta.dylib
         run: |
-          make TARGET=iphone:clang:16.5:14.0 ARCHS=arm64 FINALPACKAGE=1
-          ls -lh .theos/obj/BHInsta.dylib
+          make TARGET=iphone:clang:latest:14.0 ARCHS=arm64 FINALPACKAGE=1
+          DYLIB=$(find .theos/obj -maxdepth 2 -name "BHInsta.dylib" | head -n 1)
+          echo "Built dylib: $DYLIB"
+          test -f "$DYLIB"
+          cp "$DYLIB" ./BHInsta.dylib
+          ls -lh ./BHInsta.dylib
 
       - name: Upload BHInsta.dylib
         uses: actions/upload-artifact@v4
         with:
           name: BHInsta-dylib
-          path: .theos/obj/BHInsta.dylib
+          path: BHInsta.dylib
