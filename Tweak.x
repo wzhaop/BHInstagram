@@ -1308,18 +1308,57 @@ static BOOL bh_isBetaOrLockoutVC(UIViewController *vc) {
 %end
 
 // ------------------------------------------------------------
-// 3. 真正隐藏底部栏 Reels 与私信（Direct）按钮并自动均分居中排版
+// 3. 真正隐藏底部栏 Reels 与私信（Direct）按钮（兼容 iOS 26 毛玻璃胶囊栏与 IGTabBar）
 // ------------------------------------------------------------
-static const void *kBHOrigTabXKey = &kBHOrigTabXKey;
+static id bh_safeReadKey(id obj, NSString *key);
 
-static void bh_collectTabButtons(UIView *root, NSMutableArray<UIView *> *outButtons) {
-    Class tabBtnCls = objc_getClass("IGTabBarButton");
+static const void *kBHOrigTabXKey = &kBHOrigTabXKey;
+static const void *kBHOrigSpanMinXKey = &kBHOrigSpanMinXKey;
+static const void *kBHOrigSpanMaxXKey = &kBHOrigSpanMaxXKey;
+
+static void bh_collectKnownTabButtons(UIView *root, NSMutableArray<UIView *> *outButtons) {
     for (UIView *sub in root.subviews) {
         NSString *clsName = NSStringFromClass([sub class]) ?: @"";
-        if ((tabBtnCls && [sub isKindOfClass:tabBtnCls]) || [clsName containsString:@"IGTabBarButton"]) {
+        BOOL isKnown = [clsName containsString:@"IGTabBarButton"] ||
+                       [clsName containsString:@"UITabBarButton"] ||
+                       [clsName containsString:@"_UITabButton"] ||
+                       [clsName containsString:@"TabBarButton"];
+        if (isKnown && sub.frame.size.width >= 18.0 && sub.frame.size.height >= 18.0) {
             [outButtons addObject:sub];
         } else if (sub.subviews.count > 0) {
-            bh_collectTabButtons(sub, outButtons);
+            bh_collectKnownTabButtons(sub, outButtons);
+        }
+    }
+}
+
+static void bh_findHorizontalButtonRow(UIView *root, NSMutableArray<UIView *> *bestRow) {
+    if (bestRow.count >= 5) return;
+    NSMutableArray<UIView *> *row = [NSMutableArray array];
+    for (UIView *sub in root.subviews) {
+        if (sub.alpha <= 0.01 && !objc_getAssociatedObject(sub, kBHOrigTabXKey)) continue;
+        CGRect f = sub.frame;
+        if (f.size.width >= 24.0 && f.size.width <= 135.0 &&
+            f.size.height >= 24.0 && f.size.height <= 95.0) {
+            [row addObject:sub];
+        }
+    }
+    if (row.count == 5 || (row.count == 4 && bestRow.count < 4)) {
+        CGFloat minY = CGFLOAT_MAX, maxY = -CGFLOAT_MAX;
+        for (UIView *v in row) {
+            CGFloat cy = CGRectGetMidY(v.frame);
+            if (cy < minY) minY = cy;
+            if (cy > maxY) maxY = cy;
+        }
+        if ((maxY - minY) <= 16.0) {
+            [bestRow removeAllObjects];
+            [bestRow addObjectsFromArray:row];
+            if (bestRow.count == 5) return;
+        }
+    }
+    for (UIView *sub in root.subviews) {
+        if (sub.subviews.count > 0) {
+            bh_findHorizontalButtonRow(sub, bestRow);
+            if (bestRow.count == 5) return;
         }
     }
 }
@@ -1332,6 +1371,17 @@ static NSString *bh_tabButtonSignature(UIView *btn) {
         NSString *t = [(UIButton *)btn currentTitle];
         if (t.length) [sig appendFormat:@" %@ ", t];
     }
+    for (NSString *k in @[@"config", @"_config", @"item", @"_item", @"tabItem"]) {
+        id obj = bh_safeReadKey(btn, k);
+        if (obj) {
+            for (NSString *subK in @[@"accessibilityIdentifier", @"accessibilityLabel", @"identifier", @"title"]) {
+                id val = bh_safeReadKey(obj, subK);
+                if ([val isKindOfClass:[NSString class]] && [(NSString *)val length] > 0) {
+                    [sig appendFormat:@" %@ ", val];
+                }
+            }
+        }
+    }
     for (UIView *sub in btn.subviews) {
         if (sub.accessibilityIdentifier.length) [sig appendFormat:@" %@ ", sub.accessibilityIdentifier];
         if (sub.accessibilityLabel.length) [sig appendFormat:@" %@ ", sub.accessibilityLabel];
@@ -1339,15 +1389,20 @@ static NSString *bh_tabButtonSignature(UIView *btn) {
     return sig.lowercaseString;
 }
 
-static void bh_applyTabBarHiding(UIView *tabBar) {
+static void bh_applyTabBarHiding(UIView *tabBar, BOOL allowIndexFallback) {
+    if (!tabBar) return;
     BOOL hideReels = [BHIManager hideReelsTab];
     BOOL hideDM = [BHIManager hideDMTab];
 
     NSMutableArray<UIView *> *buttons = [NSMutableArray array];
-    bh_collectTabButtons(tabBar, buttons);
-    if (buttons.count < 2) return;
+    bh_collectKnownTabButtons(tabBar, buttons);
+    if (buttons.count < 4) {
+        [buttons removeAllObjects];
+        bh_findHorizontalButtonRow(tabBar, buttons);
+    }
+    if (buttons.count < 3) return;
 
-    // 首次记录原始 x 坐标作为稳定排序键
+    // 首次记录原始 x 坐标，避免重复 layoutSubviews 时顺序漂移
     for (UIView *btn in buttons) {
         if (!objc_getAssociatedObject(btn, kBHOrigTabXKey) && btn.frame.size.width > 1.0) {
             objc_setAssociatedObject(btn, kBHOrigTabXKey, @(btn.frame.origin.x), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1360,29 +1415,56 @@ static void bh_applyTabBarHiding(UIView *tabBar) {
         return [xa compare:xb];
     }];
 
-    NSMutableArray<UIView *> *visibleButtons = [NSMutableArray array];
-    for (UIView *btn in buttons) {
-        NSString *sig = bh_tabButtonSignature(btn);
+    // 记录按钮行原始左右边界
+    UIView *parent = buttons.firstObject.superview;
+    if (parent && !objc_getAssociatedObject(parent, kBHOrigSpanMinXKey)) {
+        CGFloat minX = CGFLOAT_MAX, maxX = 0.0;
+        for (UIView *btn in buttons) {
+            if (btn.frame.origin.x < minX) minX = btn.frame.origin.x;
+            if (CGRectGetMaxX(btn.frame) > maxX) maxX = CGRectGetMaxX(btn.frame);
+        }
+        if (maxX > minX + 100.0) {
+            objc_setAssociatedObject(parent, kBHOrigSpanMinXKey, @(minX), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            objc_setAssociatedObject(parent, kBHOrigSpanMaxXKey, @(maxX), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+    }
+
+    NSInteger reelsIdx = -1;
+    NSInteger dmIdx = -1;
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        NSString *sig = bh_tabButtonSignature(buttons[i]);
         BOOL isProtected = [sig containsString:@"mainfeed-tab"] ||
                            [sig containsString:@"explore-tab"] ||
-                           [sig containsString:@"profile-tab"];
-        BOOL isReels = !isProtected && (
-            [sig containsString:@"reels-tab"] ||
-            [sig containsString:@"reels"] ||
-            [sig containsString:@"sundial"] ||
-            [sig containsString:@"短视频"] ||
-            [sig containsString:@"リール"]
-        );
-        BOOL isDM = !isProtected && (
-            [sig containsString:@"direct-inbox-tab"] ||
-            [sig containsString:@"direct"] ||
-            [sig containsString:@"inbox"] ||
-            [sig containsString:@"私信"] ||
-            [sig containsString:@"消息"] ||
-            [sig containsString:@"メッセージ"]
-        );
+                           [sig containsString:@"profile-tab"] ||
+                           [sig containsString:@"首页"] ||
+                           [sig containsString:@"探索"] ||
+                           [sig containsString:@"搜索"] ||
+                           [sig containsString:@"个人主页"];
+        if (isProtected) continue;
 
-        BOOL shouldHide = (hideReels && isReels) || (hideDM && isDM);
+        if (reelsIdx < 0 && ([sig containsString:@"reels-tab"] || [sig containsString:@"reels"] ||
+                             [sig containsString:@"sundial"] || [sig containsString:@"短视频"] ||
+                             [sig containsString:@"连续短片"] || [sig containsString:@"リール"])) {
+            reelsIdx = (NSInteger)i;
+        }
+        if (dmIdx < 0 && ([sig containsString:@"direct-inbox-tab"] || [sig containsString:@"direct"] ||
+                          [sig containsString:@"inbox"] || [sig containsString:@"私信"] ||
+                          [sig containsString:@"消息"] || [sig containsString:@"聊天"] ||
+                          [sig containsString:@"メッセージ"])) {
+            dmIdx = (NSInteger)i;
+        }
+    }
+
+    // 457 标准 5 图标底部栏兜底位序：[0:主页, 1:Reels, 2:私信, 3:探索, 4:个人主页]
+    if (allowIndexFallback && buttons.count == 5) {
+        if (reelsIdx < 0) reelsIdx = 1;
+        if (dmIdx < 0) dmIdx = 2;
+    }
+
+    NSMutableArray<UIView *> *visibleButtons = [NSMutableArray array];
+    for (NSUInteger i = 0; i < buttons.count; i++) {
+        UIView *btn = buttons[i];
+        BOOL shouldHide = (hideReels && (NSInteger)i == reelsIdx) || (hideDM && (NSInteger)i == dmIdx);
         if (shouldHide) {
             btn.hidden = YES;
             btn.alpha = 0.0;
@@ -1395,20 +1477,24 @@ static void bh_applyTabBarHiding(UIView *tabBar) {
         }
     }
 
-    if ((hideReels || hideDM) && visibleButtons.count > 0 && visibleButtons.count < buttons.count) {
-        UIView *parent = visibleButtons.firstObject.superview;
-        if (parent && ![parent isKindOfClass:[UIStackView class]]) {
-            CGFloat totalW = parent.bounds.size.width;
-            if (totalW > 100.0) {
-                CGFloat slotW = totalW / (CGFloat)visibleButtons.count;
-                for (NSUInteger i = 0; i < visibleButtons.count; i++) {
-                    UIView *btn = visibleButtons[i];
-                    CGRect f = btn.frame;
-                    if (f.size.width < 10.0) f.size.width = slotW;
-                    f.size.width = MIN(f.size.width, slotW);
-                    f.origin.x = round(slotW * i + (slotW - f.size.width) * 0.5);
-                    btn.frame = f;
-                }
+    if ((hideReels || hideDM) && visibleButtons.count > 0 && visibleButtons.count < buttons.count && parent && ![parent isKindOfClass:[UIStackView class]]) {
+        NSNumber *minNum = objc_getAssociatedObject(parent, kBHOrigSpanMinXKey);
+        NSNumber *maxNum = objc_getAssociatedObject(parent, kBHOrigSpanMaxXKey);
+        CGFloat startX = minNum ? minNum.doubleValue : 0.0;
+        CGFloat endX = maxNum ? maxNum.doubleValue : parent.bounds.size.width;
+        CGFloat spanW = endX - startX;
+        if (spanW < 100.0) {
+            startX = 0.0;
+            spanW = parent.bounds.size.width;
+        }
+        if (spanW > 100.0) {
+            CGFloat slotW = spanW / (CGFloat)visibleButtons.count;
+            for (NSUInteger i = 0; i < visibleButtons.count; i++) {
+                UIView *btn = visibleButtons[i];
+                CGRect f = btn.frame;
+                if (f.size.width < 10.0) f.size.width = slotW;
+                f.origin.x = round(startX + slotW * i + (slotW - f.size.width) * 0.5);
+                btn.frame = f;
             }
         }
     }
@@ -1417,13 +1503,80 @@ static void bh_applyTabBarHiding(UIView *tabBar) {
 %hook IGTabBar
 - (void)layoutSubviews {
     %orig;
-    bh_applyTabBarHiding((UIView *)self);
+    bh_applyTabBarHiding((UIView *)self, YES);
+}
+%end
+
+%hook UITabBar
+- (void)layoutSubviews {
+    %orig;
+    UIView *v = (UIView *)self;
+    if (v.bounds.size.width < 180.0) return;
+    BOOL isBottomMainBar = NO;
+    if (v.window) {
+        CGRect winRect = [v convertRect:v.bounds toView:v.window];
+        if (CGRectGetMaxY(winRect) >= v.window.bounds.size.height - 135.0) {
+            isBottomMainBar = YES;
+        }
+    }
+    bh_applyTabBarHiding(v, isBottomMainBar);
+}
+%end
+
+%hook IGTabBarController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (![BHIManager hideReelsTab] && ![BHIManager hideDMTab]) return;
+    UIViewController *vc = (UIViewController *)self;
+    UIView *rootView = vc.view;
+    if (!rootView) return;
+
+    for (NSString *k in @[@"tabBar", @"_tabBar", @"customTabBar", @"_customTabBar"]) {
+        id bar = bh_safeReadKey(self, k);
+        if ([bar isKindOfClass:[UIView class]]) {
+            bh_applyTabBarHiding((UIView *)bar, YES);
+        }
+    }
+    CGFloat rootH = rootView.bounds.size.height;
+    for (UIView *sub in rootView.subviews) {
+        if (sub.hidden || sub.alpha <= 0.01) continue;
+        CGRect f = sub.frame;
+        if (f.size.width >= 180.0 && f.size.height >= 36.0 && f.size.height <= 135.0 &&
+            CGRectGetMaxY(f) >= rootH - 135.0) {
+            bh_applyTabBarHiding(sub, YES);
+        }
+    }
 }
 %end
 
 // ------------------------------------------------------------
-// 4. 全场景通用下载管理器 + 智能媒体提取 + 全画面下载键
+// 4. 全场景通用下载管理器（同步移出临时文件 + 文件头自动校准后缀）
 // ------------------------------------------------------------
+static NSString *bh_detectExtensionForFile(NSURL *fileURL, NSString *fallbackExt) {
+    NSString *ext = fallbackExt ?: @"";
+    if ([ext hasPrefix:@"."]) ext = [ext substringFromIndex:1];
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingFromURL:fileURL error:nil];
+    NSData *head = [fh readDataOfLength:12];
+    [fh closeFile];
+    if (head.length >= 12) {
+        const uint8_t *b = (const uint8_t *)head.bytes;
+        if (b[0] == 0xFF && b[1] == 0xD8) return @"jpg";
+        if (b[0] == 0x89 && b[1] == 0x50 && b[2] == 0x4E && b[3] == 0x47) return @"png";
+        if (b[4] == 'f' && b[5] == 't' && b[6] == 'y' && b[7] == 'p') {
+            if ((b[8] == 'h' && b[9] == 'e' && b[10] == 'i') ||
+                (b[8] == 'm' && b[9] == 'i' && b[10] == 'f')) {
+                return @"heic";
+            }
+            return @"mp4";
+        }
+        if (b[0] == 'R' && b[1] == 'I' && b[2] == 'F' && b[3] == 'F' &&
+            b[8] == 'W' && b[9] == 'E' && b[10] == 'B' && b[11] == 'P') {
+            return @"webp";
+        }
+    }
+    return ext.length > 0 ? ext : @"mp4";
+}
+
 @interface BHUniversalDownloadHandler : NSObject <BHDownloadDelegate>
 + (instancetype)shared;
 @end
@@ -1443,13 +1596,44 @@ static void bh_applyTabBarHiding(UIView *tabBar) {
     });
 }
 - (void)downloadDidFinish:(NSURL *)filePath Filename:(NSString *)fileName {
+    // 关键修复：必须在回调返回前同步移出 NSURLSession 临时文件，否则系统会立刻删除它
+    NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *rawExt = (fileExtension.length > 0) ? fileExtension : (fileName.pathExtension.length > 0 ? fileName.pathExtension : filePath.pathExtension);
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSURL *tmpDest = [[NSURL fileURLWithPath:docPath] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.tmp", NSUUID.UUID.UUIDString]];
+
+    BOOL saved = NO;
+    if (filePath) {
+        saved = [fm moveItemAtURL:filePath toURL:tmpDest error:nil];
+        if (!saved) {
+            saved = [fm copyItemAtURL:filePath toURL:tmpDest error:nil];
+        }
+        if (!saved) {
+            NSData *rawData = [NSData dataWithContentsOfURL:filePath];
+            if (rawData.length > 0) {
+                saved = [rawData writeToURL:tmpDest atomically:YES];
+            }
+        }
+    }
+
+    NSURL *finalURL = tmpDest;
+    if (saved) {
+        NSString *realExt = bh_detectExtensionForFile(tmpDest, rawExt);
+        NSURL *renamedURL = [[NSURL fileURLWithPath:docPath] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", NSUUID.UUID.UUIDString, realExt]];
+        if ([fm moveItemAtURL:tmpDest toURL:renamedURL error:nil]) {
+            finalURL = renamedURL;
+        }
+    }
+
     dispatch_async(dispatch_get_main_queue(), ^{
-        NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-        NSString *ext = (fileExtension.length > 0) ? fileExtension : (filePath.pathExtension.length > 0 ? filePath.pathExtension : @"mp4");
-        NSURL *newFilePath = [[NSURL fileURLWithPath:docPath] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", NSUUID.UUID.UUIDString, ext]];
-        [[NSFileManager defaultManager] moveItemAtURL:filePath toURL:newFilePath error:nil];
         [hud dismiss];
-        [BHIManager showSaveVC:newFilePath];
+        if (saved && [fm fileExistsAtPath:finalURL.path]) {
+            [BHIManager showSaveVC:finalURL];
+        } else {
+            UIAlertController *err = [UIAlertController alertControllerWithTitle:@"BHInstagram" message:@"临时文件保存失败，请重试" preferredStyle:UIAlertControllerStyleAlert];
+            [err addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleCancel handler:nil]];
+            [topMostController() presentViewController:err animated:YES completion:nil];
+        }
     });
 }
 - (void)downloadDidFailureWithError:(NSError *)error {
@@ -1538,7 +1722,6 @@ static id bh_extractMediaAndIndex(UIView *startView, NSInteger *outIndex) {
 
     UIResponder *cur = startView;
     for (int step = 0; step < 18 && cur; step++) {
-        // 优先尝试获取多图轮播当前页码
         if (!gotIndex) {
             for (NSString *idxKey in @[@"pageControlCurrentPage", @"currentPage", @"currentCarouselIndex", @"currentIndex"]) {
                 id idxObj = bh_safeReadKey(cur, idxKey);
@@ -1553,7 +1736,6 @@ static id bh_extractMediaAndIndex(UIView *startView, NSInteger *outIndex) {
                 if ([sv isKindOfClass:[UICollectionView class]]) {
                     NSIndexPath *ip = [(UICollectionView *)sv indexPathForCell:(UICollectionViewCell *)cur];
                     if (ip && [(UICollectionView *)sv numberOfItemsInSection:ip.section] > 1) {
-                        // 检查是否为横向轮播集合视图
                         UICollectionViewLayout *layout = [(UICollectionView *)sv collectionViewLayout];
                         if ([layout isKindOfClass:[UICollectionViewFlowLayout class]] &&
                             [(UICollectionViewFlowLayout *)layout scrollDirection] == UICollectionViewScrollDirectionHorizontal) {
@@ -1572,7 +1754,6 @@ static id bh_extractMediaAndIndex(UIView *startView, NSInteger *outIndex) {
         cur = [cur nextResponder];
     }
 
-    // 兜底：若还没找到，尝试沿 superview 链再扫一次
     if (!foundMedia) {
         UIView *v = startView;
         for (int step = 0; step < 15 && v; step++) {
@@ -1684,7 +1865,7 @@ static BOOL bh_hasAncestorWithDownloadTag(UIView *view, NSInteger tag) {
 }
 %end
 
-// 4.3 Reels 全屏视频/图片/轮播专属置顶下载键（位于右上角 "+" 按钮下方）
+// 4.3 Reels 全屏视频/图片/轮播专属置顶下载键（位于右上角 "+" 按钮下方留出间距）
 static void bh_layoutReelsDownloadButton(UIView *view) {
     if (![BHIManager downloadVideos]) return;
     if (view.bounds.size.width < 220.0 || view.bounds.size.height < 350.0) return;
@@ -1692,7 +1873,7 @@ static void bh_layoutReelsDownloadButton(UIView *view) {
     CGFloat topInset = view.safeAreaInsets.top;
     if (topInset < 20.0) topInset = 44.0;
     UIButton *btn = bh_ensureFloatingDownloadButton(view, 9993, sz);
-    btn.frame = CGRectMake(view.bounds.size.width - sz - 14.0, topInset + 58.0, sz, sz);
+    btn.frame = CGRectMake(view.bounds.size.width - sz - 14.0, topInset + 72.0, sz, sz);
 }
 
 %hook IGSundialViewerControlsOverlayView
@@ -1729,7 +1910,7 @@ static void bh_layoutReelsDownloadButton(UIView *view) {
 }
 %end
 
-// 4.4 快拍（Story）全屏置顶下载键（位于右上角关闭按钮下方，不被遮挡）
+// 4.4 快拍（Story）全屏置顶下载键
 %hook IGStoryFullscreenCell
 - (void)layoutSubviews {
     %orig;
