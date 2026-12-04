@@ -1,3 +1,5 @@
+static void bh_initSideloadFix(void);
+#import <Security/Security.h>
 #import "InstagramHeaders.h"
 #import <substrate.h>
 #import <objc/runtime.h>
@@ -852,7 +854,7 @@ static BOOL isAuthenticationShowed = FALSE;
     seenButton.layer.masksToBounds = NO;
     [seenButton setTranslatesAutoresizingMaskIntoConstraints:false];
     
-    if ([BHIManager downloadVideos]) {
+    if (NO && [BHIManager downloadVideos]) {
         [self addSubview:downloadButton];
         [NSLayoutConstraint activateConstraints:@[
             [downloadButton.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-105],
@@ -1068,6 +1070,7 @@ static BOOL isAuthenticationShowed = FALSE;
 // %end
 
 %ctor {
+    bh_initSideloadFix();
     // fakeGroupContainerURL = [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/FakeGroupContainers"] isDirectory:YES];
     // loadKeychainAccessGroup();
     
@@ -1089,26 +1092,204 @@ static BOOL isAuthenticationShowed = FALSE;
     [topMostController() presentViewController:alert animated:YES completion:nil];
 }
 %end
+// === 457 适配补丁：全功能修复 v2 ===
 
-// === 457 适配补丁：屏蔽 Beta/TestFlight 过期更新拦截页 ===
-%hook UIViewController
-- (void)presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
-    if (viewControllerToPresent) {
-        NSString *clsName = NSStringFromClass([viewControllerToPresent class]);
-        if ([clsName containsString:@"DogfoodingProductionLockout"] || [clsName containsString:@"DogfoodingLockout"]) {
-            if (completion) completion();
-            return;
+// ------------------------------------------------------------
+// 1. SideStore 免重登修复（Keychain 合法访问组接管 + AppGroup 本地持久化）
+// ------------------------------------------------------------
+static NSString *bh_keychainAccessGroup = nil;
+static NSURL *bh_fakeGroupBaseURL = nil;
+
+static void bh_probeKeychainAccessGroup(void) {
+    NSDictionary *query = @{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrAccount: @"bh_kc_probe_acct",
+        (__bridge id)kSecAttrService: @"bh_kc_probe_svc",
+        (__bridge id)kSecReturnAttributes: @YES
+    };
+    CFTypeRef result = NULL;
+    OSStatus status = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
+    if (status == errSecItemNotFound) {
+        NSMutableDictionary *addQ = [query mutableCopy];
+        addQ[(__bridge id)kSecValueData] = [@"1" dataUsingEncoding:NSUTF8StringEncoding];
+        status = SecItemAdd((__bridge CFDictionaryRef)addQ, &result);
+    }
+    if (status == errSecSuccess && result && CFGetTypeID(result) == CFDictionaryGetTypeID()) {
+        NSDictionary *dict = (__bridge_transfer NSDictionary *)result;
+        NSString *grp = dict[(__bridge id)kSecAttrAccessGroup];
+        if ([grp isKindOfClass:[NSString class]] && grp.length > 0) {
+            bh_keychainAccessGroup = [grp copy];
         }
-        if ([viewControllerToPresent isKindOfClass:[UINavigationController class]]) {
-            UIViewController *topVC = [(UINavigationController *)viewControllerToPresent topViewController];
-            NSString *topName = topVC ? NSStringFromClass([topVC class]) : @"";
-            if ([topName containsString:@"DogfoodingProductionLockout"] || [topName containsString:@"DogfoodingLockout"]) {
-                if (completion) completion();
-                return;
+    } else if (result) {
+        CFRelease(result);
+    }
+    SecItemDelete((__bridge CFDictionaryRef)@{
+        (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
+        (__bridge id)kSecAttrAccount: @"bh_kc_probe_acct",
+        (__bridge id)kSecAttrService: @"bh_kc_probe_svc"
+    });
+}
+
+static void bh_patchKeychainGettersAndSetters(void) {
+    if (!bh_keychainAccessGroup.length) return;
+    unsigned int clsCount = 0;
+    Class *classes = objc_copyClassList(&clsCount);
+    if (!classes) return;
+
+    NSArray<NSString *> *getterNames = @[@"accessGroup", @"keychainAccessGroup", @"sharedAccessGroup"];
+    SEL setAccessGroupSel = @selector(setAccessGroup:);
+
+    for (unsigned int i = 0; i < clsCount; i++) {
+        Class cls = classes[i];
+        const char *name = class_getName(cls);
+        if (!name) continue;
+        if (!strstr(name, "Keychain") && !strstr(name, "KeyChain")) continue;
+
+        for (NSString *gName in getterNames) {
+            SEL sel = NSSelectorFromString(gName);
+            Method m = class_getInstanceMethod(cls, sel);
+            if (m && method_getNumberOfArguments(m) == 2) {
+                char retType[16] = {0};
+                method_getReturnType(m, retType, sizeof(retType));
+                if (retType[0] == '@') {
+                    IMP newImp = imp_implementationWithBlock(^NSString *(id _self) {
+                        return bh_keychainAccessGroup;
+                    });
+                    method_setImplementation(m, newImp);
+                }
             }
         }
+
+        Method sm = class_getInstanceMethod(cls, setAccessGroupSel);
+        if (sm && method_getNumberOfArguments(sm) == 3) {
+            IMP origImp = method_getImplementation(sm);
+            IMP newImp = imp_implementationWithBlock(^(id _self, id grp) {
+                ((void(*)(id, SEL, id))origImp)(_self, setAccessGroupSel, bh_keychainAccessGroup);
+            });
+            method_setImplementation(sm, newImp);
+        }
+    }
+    free(classes);
+}
+
+static void bh_initSideloadFix(void) {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        if (docs.length) {
+            bh_fakeGroupBaseURL = [NSURL fileURLWithPath:[docs stringByAppendingPathComponent:@"FakeGroupContainers"] isDirectory:YES];
+            [[NSFileManager defaultManager] createDirectoryAtURL:bh_fakeGroupBaseURL withIntermediateDirectories:YES attributes:nil error:nil];
+        }
+        bh_probeKeychainAccessGroup();
+        bh_patchKeychainGettersAndSetters();
+    });
+}
+
+%hook NSFileManager
+- (NSURL *)containerURLForSecurityApplicationGroupIdentifier:(NSString *)groupIdentifier {
+    NSURL *origURL = %orig;
+    if (origURL) return origURL;
+    if (!groupIdentifier.length || !bh_fakeGroupBaseURL) return nil;
+    NSURL *fakeURL = [bh_fakeGroupBaseURL URLByAppendingPathComponent:groupIdentifier isDirectory:YES];
+    [self createDirectoryAtURL:fakeURL withIntermediateDirectories:YES attributes:nil error:nil];
+    return fakeURL;
+}
+%end
+
+%hook NSUserDefaults
+- (instancetype)initWithSuiteName:(NSString *)suitename {
+    if (suitename.length && [suitename hasPrefix:@"group."]) {
+        return %orig([@"bh_local_" stringByAppendingString:suitename]);
+    }
+    return %orig;
+}
+%end
+
+%hook UICKeyChainStore
+- (instancetype)initWithService:(NSString *)service accessGroup:(NSString *)accessGroup {
+    return %orig(service, bh_keychainAccessGroup ?: accessGroup);
+}
++ (instancetype)keyChainStoreWithService:(NSString *)service accessGroup:(NSString *)accessGroup {
+    return %orig(service, bh_keychainAccessGroup ?: accessGroup);
+}
+- (NSString *)accessGroup {
+    return bh_keychainAccessGroup ?: %orig;
+}
+%end
+
+%hook FBKeychainItemController
+- (instancetype)initWithServiceID:(NSString *)serviceID accessGroup:(NSString *)accessGroup {
+    return %orig(serviceID, bh_keychainAccessGroup ?: accessGroup);
+}
+- (instancetype)initWithServiceID:(NSString *)serviceID accessGroup:(NSString *)accessGroup userID:(NSString *)userID {
+    return %orig(serviceID, bh_keychainAccessGroup ?: accessGroup, userID);
+}
+- (NSString *)accessGroup {
+    return bh_keychainAccessGroup ?: %orig;
+}
+%end
+
+%hook FBBaseKeychainStore
+- (NSString *)accessGroup {
+    return bh_keychainAccessGroup ?: %orig;
+}
+%end
+
+%hook FBSDKKeychainStore
+- (instancetype)initWithService:(NSString *)service accessGroup:(NSString *)accessGroup {
+    return %orig(service, bh_keychainAccessGroup ?: accessGroup);
+}
+- (NSString *)accessGroup {
+    return bh_keychainAccessGroup ?: %orig;
+}
+%end
+
+// ------------------------------------------------------------
+// 2. 彻底屏蔽 TestFlight Beta 过期弹窗与 Dogfooding 内测锁定页
+// ------------------------------------------------------------
+static BOOL bh_isBetaOrLockoutClassName(NSString *clsName) {
+    if (!clsName.length) return NO;
+    return [clsName containsString:@"DogfoodingProductionLockout"] ||
+           [clsName containsString:@"DogfoodingLockout"] ||
+           [clsName containsString:@"TestFlightUpdateNudge"] ||
+           [clsName containsString:@"TestFlightUpdateNag"] ||
+           [clsName containsString:@"TestFlightNag"] ||
+           [clsName containsString:@"UpdateNudgeViewController"];
+}
+
+static BOOL bh_isBetaOrLockoutVC(UIViewController *vc) {
+    if (!vc) return NO;
+    if (bh_isBetaOrLockoutClassName(NSStringFromClass([vc class]))) return YES;
+    if ([vc isKindOfClass:[UINavigationController class]]) {
+        UINavigationController *nav = (UINavigationController *)vc;
+        if (bh_isBetaOrLockoutVC(nav.topViewController)) return YES;
+        if (bh_isBetaOrLockoutVC(nav.viewControllers.firstObject)) return YES;
+    }
+    return NO;
+}
+
+%hook UIViewController
+- (void)presentViewController:(UIViewController *)viewControllerToPresent animated:(BOOL)flag completion:(void (^)(void))completion {
+    if (bh_isBetaOrLockoutVC(viewControllerToPresent)) {
+        if (completion) completion();
+        return;
     }
     %orig;
+}
+- (void)viewWillAppear:(BOOL)animated {
+    %orig;
+    if (bh_isBetaOrLockoutVC(self)) {
+        self.view.hidden = YES;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self dismissViewControllerAnimated:NO completion:nil];
+        });
+    }
+}
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    if (bh_isBetaOrLockoutVC(self)) {
+        [self dismissViewControllerAnimated:NO completion:nil];
+    }
 }
 %end
 
@@ -1119,42 +1300,442 @@ static BOOL isAuthenticationShowed = FALSE;
 }
 %end
 
+%hook TestFlightUpdateNudgeViewController
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    [self dismissViewControllerAnimated:NO completion:nil];
+}
+%end
 
-// === 457 适配补丁：隐藏底部栏 Reels 与私信按钮 ===
-static NSArray<UIViewController *> *bh_filterTabViewControllers(NSArray<UIViewController *> *vcs) {
-    if (!vcs.count) return vcs;
+// ------------------------------------------------------------
+// 3. 真正隐藏底部栏 Reels 与私信（Direct）按钮并自动均分居中排版
+// ------------------------------------------------------------
+static const void *kBHOrigTabXKey = &kBHOrigTabXKey;
+
+static void bh_collectTabButtons(UIView *root, NSMutableArray<UIView *> *outButtons) {
+    Class tabBtnCls = objc_getClass("IGTabBarButton");
+    for (UIView *sub in root.subviews) {
+        NSString *clsName = NSStringFromClass([sub class]) ?: @"";
+        if ((tabBtnCls && [sub isKindOfClass:tabBtnCls]) || [clsName containsString:@"IGTabBarButton"]) {
+            [outButtons addObject:sub];
+        } else if (sub.subviews.count > 0) {
+            bh_collectTabButtons(sub, outButtons);
+        }
+    }
+}
+
+static NSString *bh_tabButtonSignature(UIView *btn) {
+    NSMutableString *sig = [NSMutableString string];
+    if (btn.accessibilityIdentifier.length) [sig appendFormat:@" %@ ", btn.accessibilityIdentifier];
+    if (btn.accessibilityLabel.length) [sig appendFormat:@" %@ ", btn.accessibilityLabel];
+    if ([btn isKindOfClass:[UIButton class]]) {
+        NSString *t = [(UIButton *)btn currentTitle];
+        if (t.length) [sig appendFormat:@" %@ ", t];
+    }
+    for (UIView *sub in btn.subviews) {
+        if (sub.accessibilityIdentifier.length) [sig appendFormat:@" %@ ", sub.accessibilityIdentifier];
+        if (sub.accessibilityLabel.length) [sig appendFormat:@" %@ ", sub.accessibilityLabel];
+    }
+    return sig.lowercaseString;
+}
+
+static void bh_applyTabBarHiding(UIView *tabBar) {
     BOOL hideReels = [BHIManager hideReelsTab];
     BOOL hideDM = [BHIManager hideDMTab];
-    if (!hideReels && !hideDM) return vcs;
 
-    NSMutableArray<UIViewController *> *filtered = [NSMutableArray array];
-    NSUInteger total = vcs.count;
-    [vcs enumerateObjectsUsingBlock:^(UIViewController *vc, NSUInteger idx, BOOL *stop) {
-        NSString *ident = (vc.tabBarItem.accessibilityIdentifier ?: @"").lowercaseString;
-        NSString *clsName = NSStringFromClass([vc class]) ?: @"";
-        if ([vc isKindOfClass:[UINavigationController class]]) {
-            UIViewController *root = [(UINavigationController *)vc viewControllers].firstObject;
-            if (root) clsName = [clsName stringByAppendingFormat:@" %@", NSStringFromClass([root class])];
+    NSMutableArray<UIView *> *buttons = [NSMutableArray array];
+    bh_collectTabButtons(tabBar, buttons);
+    if (buttons.count < 2) return;
+
+    // 首次记录原始 x 坐标作为稳定排序键
+    for (UIView *btn in buttons) {
+        if (!objc_getAssociatedObject(btn, kBHOrigTabXKey) && btn.frame.size.width > 1.0) {
+            objc_setAssociatedObject(btn, kBHOrigTabXKey, @(btn.frame.origin.x), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
         }
-        BOOL isReels = ([ident containsString:@"sundial"] || [ident containsString:@"reels"] ||
-                        [clsName containsString:@"Sundial"] || [clsName containsString:@"Reels"] ||
-                        (total == 5 && idx == 1));
-        BOOL isDM = ([ident containsString:@"direct"] || [ident containsString:@"inbox"] ||
-                     [clsName containsString:@"Direct"] ||
-                     (total == 5 && idx == 2));
-        if ((hideReels && isReels) || (hideDM && isDM)) {
-            return;
-        }
-        [filtered addObject:vc];
+    }
+
+    [buttons sortUsingComparator:^NSComparisonResult(UIView *a, UIView *b) {
+        NSNumber *xa = objc_getAssociatedObject(a, kBHOrigTabXKey) ?: @(a.frame.origin.x);
+        NSNumber *xb = objc_getAssociatedObject(b, kBHOrigTabXKey) ?: @(b.frame.origin.x);
+        return [xa compare:xb];
     }];
-    return filtered.count > 0 ? [filtered copy] : vcs;
+
+    NSMutableArray<UIView *> *visibleButtons = [NSMutableArray array];
+    for (UIView *btn in buttons) {
+        NSString *sig = bh_tabButtonSignature(btn);
+        BOOL isProtected = [sig containsString:@"mainfeed-tab"] ||
+                           [sig containsString:@"explore-tab"] ||
+                           [sig containsString:@"profile-tab"];
+        BOOL isReels = !isProtected && (
+            [sig containsString:@"reels-tab"] ||
+            [sig containsString:@"reels"] ||
+            [sig containsString:@"sundial"] ||
+            [sig containsString:@"短视频"] ||
+            [sig containsString:@"リール"]
+        );
+        BOOL isDM = !isProtected && (
+            [sig containsString:@"direct-inbox-tab"] ||
+            [sig containsString:@"direct"] ||
+            [sig containsString:@"inbox"] ||
+            [sig containsString:@"私信"] ||
+            [sig containsString:@"消息"] ||
+            [sig containsString:@"メッセージ"]
+        );
+
+        BOOL shouldHide = (hideReels && isReels) || (hideDM && isDM);
+        if (shouldHide) {
+            btn.hidden = YES;
+            btn.alpha = 0.0;
+            btn.userInteractionEnabled = NO;
+        } else {
+            btn.hidden = NO;
+            btn.alpha = 1.0;
+            btn.userInteractionEnabled = YES;
+            [visibleButtons addObject:btn];
+        }
+    }
+
+    if ((hideReels || hideDM) && visibleButtons.count > 0 && visibleButtons.count < buttons.count) {
+        UIView *parent = visibleButtons.firstObject.superview;
+        if (parent && ![parent isKindOfClass:[UIStackView class]]) {
+            CGFloat totalW = parent.bounds.size.width;
+            if (totalW > 100.0) {
+                CGFloat slotW = totalW / (CGFloat)visibleButtons.count;
+                for (NSUInteger i = 0; i < visibleButtons.count; i++) {
+                    UIView *btn = visibleButtons[i];
+                    CGRect f = btn.frame;
+                    if (f.size.width < 10.0) f.size.width = slotW;
+                    f.size.width = MIN(f.size.width, slotW);
+                    f.origin.x = round(slotW * i + (slotW - f.size.width) * 0.5);
+                    btn.frame = f;
+                }
+            }
+        }
+    }
 }
 
-%hook IGTabBarController
-- (void)setViewControllers:(NSArray<UIViewController *> *)viewControllers animated:(BOOL)animated {
-    %orig(bh_filterTabViewControllers(viewControllers), animated);
+%hook IGTabBar
+- (void)layoutSubviews {
+    %orig;
+    bh_applyTabBarHiding(self);
 }
-- (void)setViewControllers:(NSArray<UIViewController *> *)viewControllers {
-    %orig(bh_filterTabViewControllers(viewControllers));
+%end
+
+// ------------------------------------------------------------
+// 4. 全场景通用下载管理器 + 智能媒体提取 + 全画面下载键
+// ------------------------------------------------------------
+@interface BHUniversalDownloadHandler : NSObject <BHDownloadDelegate>
++ (instancetype)shared;
+@end
+
+@implementation BHUniversalDownloadHandler
++ (instancetype)shared {
+    static BHUniversalDownloadHandler *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ inst = [[self alloc] init]; });
+    return inst;
+}
+- (void)downloadProgress:(float)progress {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (hud) {
+            hud.detailTextLabel.text = [BHIManager getDownloadingPersent:progress];
+        }
+    });
+}
+- (void)downloadDidFinish:(NSURL *)filePath Filename:(NSString *)fileName {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *ext = (fileExtension.length > 0) ? fileExtension : (filePath.pathExtension.length > 0 ? filePath.pathExtension : @"mp4");
+        NSURL *newFilePath = [[NSURL fileURLWithPath:docPath] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.%@", NSUUID.UUID.UUIDString, ext]];
+        [[NSFileManager defaultManager] moveItemAtURL:filePath toURL:newFilePath error:nil];
+        [hud dismiss];
+        [BHIManager showSaveVC:newFilePath];
+    });
+}
+- (void)downloadDidFailureWithError:(NSError *)error {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [hud dismiss];
+    });
+}
+@end
+
+static id bh_safeReadKey(id obj, NSString *key) {
+    if (!obj || !key.length) return nil;
+    SEL sel = NSSelectorFromString(key);
+    if ([obj respondsToSelector:sel]) {
+        @try {
+            return [obj valueForKey:key];
+        } @catch (NSException *e) {
+            return nil;
+        }
+    }
+    Ivar ivar = class_getInstanceVariable([obj class], key.UTF8String);
+    if (ivar) {
+        const char *enc = ivar_getTypeEncoding(ivar);
+        if (enc && enc[0] == '@') {
+            @try {
+                return object_getIvar(obj, ivar);
+            } @catch (NSException *e) {
+                return nil;
+            }
+        }
+    }
+    return nil;
+}
+
+static BOOL bh_isMediaCandidate(id obj) {
+    if (!obj) return NO;
+    Class mediaCls = objc_getClass("IGMedia");
+    if (mediaCls && [obj isKindOfClass:mediaCls]) return YES;
+    if ([obj respondsToSelector:@selector(video)] || [obj respondsToSelector:@selector(photo)]) {
+        if ([obj respondsToSelector:@selector(pk)] || [obj respondsToSelector:@selector(mediaType)] || [obj respondsToSelector:@selector(carouselMedias)]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static id bh_findMediaInObject(id obj, int depth, NSMutableSet *visited) {
+    if (!obj || depth > 3) return nil;
+    NSValue *ptr = [NSValue valueWithNonretainedObject:obj];
+    if ([visited containsObject:ptr]) return nil;
+    [visited addObject:ptr];
+
+    if (bh_isMediaCandidate(obj)) return obj;
+
+    NSArray<NSString *> *directKeys = @[
+        @"media", @"_media", @"feedItem", @"_feedItem",
+        @"currentMedia", @"currentStoryItem", @"storyItem", @"_storyItem",
+        @"item", @"_item"
+    ];
+    for (NSString *k in directKeys) {
+        id val = bh_safeReadKey(obj, k);
+        if (bh_isMediaCandidate(val)) return val;
+    }
+
+    if (depth < 3) {
+        NSArray<NSString *> *nestedKeys = @[
+            @"viewModel", @"_viewModel", @"delegate", @"_delegate",
+            @"sectionController", @"_sectionController",
+            @"video", @"model", @"_model", @"dataSource", @"overlayView", @"controlsOverlay"
+        ];
+        for (NSString *k in nestedKeys) {
+            id val = bh_safeReadKey(obj, k);
+            if (val && ![val isKindOfClass:[NSString class]] && ![val isKindOfClass:[NSNumber class]]) {
+                id found = bh_findMediaInObject(val, depth + 1, visited);
+                if (found) return found;
+            }
+        }
+    }
+    return nil;
+}
+
+static id bh_extractMediaAndIndex(UIView *startView, NSInteger *outIndex) {
+    if (outIndex) *outIndex = 0;
+    NSMutableSet *visited = [NSMutableSet set];
+    id foundMedia = nil;
+    BOOL gotIndex = NO;
+
+    UIResponder *cur = startView;
+    for (int step = 0; step < 18 && cur; step++) {
+        // 优先尝试获取多图轮播当前页码
+        if (!gotIndex) {
+            for (NSString *idxKey in @[@"pageControlCurrentPage", @"currentPage", @"currentCarouselIndex", @"currentIndex"]) {
+                id idxObj = bh_safeReadKey(cur, idxKey);
+                if ([idxObj isKindOfClass:[NSNumber class]]) {
+                    if (outIndex) *outIndex = [idxObj integerValue];
+                    gotIndex = YES;
+                    break;
+                }
+            }
+            if (!gotIndex && [cur isKindOfClass:[UICollectionViewCell class]]) {
+                UIView *sv = [(UIView *)cur superview];
+                if ([sv isKindOfClass:[UICollectionView class]]) {
+                    NSIndexPath *ip = [(UICollectionView *)sv indexPathForCell:(UICollectionViewCell *)cur];
+                    if (ip && [(UICollectionView *)sv numberOfItemsInSection:ip.section] > 1) {
+                        // 检查是否为横向轮播集合视图
+                        UICollectionViewLayout *layout = [(UICollectionView *)sv collectionViewLayout];
+                        if ([layout isKindOfClass:[UICollectionViewFlowLayout class]] &&
+                            [(UICollectionViewFlowLayout *)layout scrollDirection] == UICollectionViewScrollDirectionHorizontal) {
+                            if (outIndex) *outIndex = ip.item;
+                            gotIndex = YES;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (!foundMedia) {
+            foundMedia = bh_findMediaInObject(cur, 0, visited);
+        }
+        if (foundMedia && gotIndex) break;
+        cur = [cur nextResponder];
+    }
+
+    // 兜底：若还没找到，尝试沿 superview 链再扫一次
+    if (!foundMedia) {
+        UIView *v = startView;
+        for (int step = 0; step < 15 && v; step++) {
+            foundMedia = bh_findMediaInObject(v, 0, visited);
+            if (foundMedia) break;
+            v = v.superview;
+        }
+    }
+    return foundMedia;
+}
+
+static void bh_triggerDownloadFromView(UIView *sourceView) {
+    NSInteger pageIdx = 0;
+    id media = bh_extractMediaAndIndex(sourceView, &pageIdx);
+    UIViewController *topVC = topMostController();
+    if (!media) {
+        UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:@"BHInstagram" message:@"未识别到当前媒体，请滑动一下后重试" preferredStyle:UIAlertControllerStyleAlert];
+        [errAlert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleCancel handler:nil]];
+        [topVC presentViewController:errAlert animated:YES completion:nil];
+        return;
+    }
+    UIAlertController *alert = showDownloadMediaAlert((IGMedia *)media, [BHUniversalDownloadHandler shared], pageIdx);
+    if (alert) {
+        [topVC presentViewController:alert animated:YES completion:nil];
+    }
+}
+
+static UIButton *bh_ensureFloatingDownloadButton(UIView *container, NSInteger tag, CGFloat size) {
+    UIButton *btn = (UIButton *)[container viewWithTag:tag];
+    if (!btn) {
+        btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.tag = tag;
+        btn.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.48];
+        btn.tintColor = [UIColor whiteColor];
+        btn.layer.cornerRadius = size * 0.5;
+        btn.layer.borderWidth = 0.8;
+        btn.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.35].CGColor;
+        btn.layer.shadowColor = [UIColor blackColor].CGColor;
+        btn.layer.shadowOpacity = 0.35;
+        btn.layer.shadowOffset = CGSizeMake(0, 1);
+        btn.layer.shadowRadius = 2;
+        btn.clipsToBounds = NO;
+        UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:size * 0.44 weight:UIImageSymbolWeightBold];
+        [btn setImage:[UIImage systemImageNamed:@"arrow.down" withConfiguration:cfg] forState:UIControlStateNormal];
+
+        __weak UIView *weakContainer = container;
+        [btn addAction:[UIAction actionWithHandler:^(__kindof UIAction * _Nonnull action) {
+            UIView *strongC = weakContainer;
+            if (strongC) bh_triggerDownloadFromView(strongC);
+        }] forControlEvents:UIControlEventTouchUpInside];
+
+        [container addSubview:btn];
+    }
+    btn.hidden = NO;
+    [container bringSubviewToFront:btn];
+    return btn;
+}
+
+static BOOL bh_hasAncestorWithDownloadTag(UIView *view, NSInteger tag) {
+    UIView *v = view.superview;
+    for (int i = 0; i < 8 && v; i++) {
+        if ([v viewWithTag:tag]) return YES;
+        v = v.superview;
+    }
+    return NO;
+}
+
+// 4.1 所有信息流 / 探索页 / 个人主页的图片右上角下载键
+%hook IGFeedPhotoView
+- (void)layoutSubviews {
+    %orig;
+    if (![BHIManager downloadVideos]) return;
+    if (self.bounds.size.width < 180.0 || self.bounds.size.height < 140.0) {
+        UIView *old = [self viewWithTag:9991];
+        if (old) old.hidden = YES;
+        return;
+    }
+    // 如果处于 Reels 全屏容器内则交由 Reels 专属按钮处理，防止重复
+    if (bh_hasAncestorWithDownloadTag(self, 9993) || bh_hasAncestorWithDownloadTag(self, 9994)) {
+        UIView *old = [self viewWithTag:9991];
+        if (old) old.hidden = YES;
+        return;
+    }
+    CGFloat sz = 34.0;
+    UIButton *btn = bh_ensureFloatingDownloadButton(self, 9991, sz);
+    btn.frame = CGRectMake(self.bounds.size.width - sz - 12.0, 12.0, sz, sz);
+}
+%end
+
+// 4.2 所有信息流 / 探索页 / 个人主页的视频右上角下载键
+%hook IGFeedItemVideoView
+- (void)layoutSubviews {
+    %orig;
+    if (![BHIManager downloadVideos]) return;
+    if (self.bounds.size.width < 180.0 || self.bounds.size.height < 140.0) {
+        UIView *old = [self viewWithTag:9992];
+        if (old) old.hidden = YES;
+        return;
+    }
+    if (bh_hasAncestorWithDownloadTag(self, 9993) || bh_hasAncestorWithDownloadTag(self, 9994)) {
+        UIView *old = [self viewWithTag:9992];
+        if (old) old.hidden = YES;
+        return;
+    }
+    CGFloat sz = 34.0;
+    UIButton *btn = bh_ensureFloatingDownloadButton(self, 9992, sz);
+    btn.frame = CGRectMake(self.bounds.size.width - sz - 12.0, 12.0, sz, sz);
+}
+%end
+
+// 4.3 Reels 全屏视频/图片/轮播专属置顶下载键（位于右上角 "+" 按钮下方）
+static void bh_layoutReelsDownloadButton(UIView *view) {
+    if (![BHIManager downloadVideos]) return;
+    if (view.bounds.size.width < 220.0 || view.bounds.size.height < 350.0) return;
+    CGFloat sz = 38.0;
+    CGFloat topInset = view.safeAreaInsets.top;
+    if (topInset < 20.0) topInset = 44.0;
+    UIButton *btn = bh_ensureFloatingDownloadButton(view, 9993, sz);
+    btn.frame = CGRectMake(view.bounds.size.width - sz - 14.0, topInset + 58.0, sz, sz);
+}
+
+%hook IGSundialViewerControlsOverlayView
+- (void)layoutSubviews {
+    %orig;
+    bh_layoutReelsDownloadButton(self);
+}
+%end
+
+%hook _TtC30IGSundialViewerControlsOverlay34IGSundialViewerControlsOverlayView
+- (void)layoutSubviews {
+    %orig;
+    bh_layoutReelsDownloadButton(self);
+}
+%end
+
+%hook IGSundialViewerVideoCell
+- (void)layoutSubviews {
+    %orig;
+    if (![self viewWithTag:9993]) {
+        bh_layoutReelsDownloadButton(self);
+    }
+}
+%end
+
+%hook IGSundialViewerPhotoCell
+- (void)layoutSubviews {
+    %orig;
+    if (![self viewWithTag:9993]) {
+        bh_layoutReelsDownloadButton(self);
+    }
+}
+%end
+
+// 4.4 快拍（Story）全屏置顶下载键（位于右上角关闭按钮下方，不被遮挡）
+%hook IGStoryFullscreenCell
+- (void)layoutSubviews {
+    %orig;
+    if (![BHIManager downloadVideos]) return;
+    if (self.bounds.size.width < 220.0 || self.bounds.size.height < 350.0) return;
+    CGFloat sz = 36.0;
+    CGFloat topInset = self.safeAreaInsets.top;
+    if (topInset < 20.0) topInset = 44.0;
+    UIButton *btn = bh_ensureFloatingDownloadButton(self, 9994, sz);
+    btn.frame = CGRectMake(self.bounds.size.width - sz - 14.0, topInset + 84.0, sz, sz);
 }
 %end
