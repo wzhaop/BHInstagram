@@ -1281,14 +1281,14 @@ static BOOL bh_isBetaOrLockoutVC(UIViewController *vc) {
     if (bh_isBetaOrLockoutVC(self)) {
         self.view.hidden = YES;
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self dismissViewControllerAnimated:NO completion:nil];
+            [(UIViewController *)self dismissViewControllerAnimated:NO completion:nil];
         });
     }
 }
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
     if (bh_isBetaOrLockoutVC(self)) {
-        [self dismissViewControllerAnimated:NO completion:nil];
+        [(UIViewController *)self dismissViewControllerAnimated:NO completion:nil];
     }
 }
 %end
@@ -1296,14 +1296,14 @@ static BOOL bh_isBetaOrLockoutVC(UIViewController *vc) {
 %hook _TtC17IGDogfoodingFirst41DogfoodingProductionLockoutViewController
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
-    [self dismissViewControllerAnimated:NO completion:nil];
+    [(UIViewController *)self dismissViewControllerAnimated:NO completion:nil];
 }
 %end
 
 %hook TestFlightUpdateNudgeViewController
 - (void)viewDidAppear:(BOOL)animated {
     %orig;
-    [self dismissViewControllerAnimated:NO completion:nil];
+    [(UIViewController *)self dismissViewControllerAnimated:NO completion:nil];
 }
 %end
 
@@ -1417,7 +1417,7 @@ static void bh_applyTabBarHiding(UIView *tabBar) {
 %hook IGTabBar
 - (void)layoutSubviews {
     %orig;
-    bh_applyTabBarHiding(self);
+    bh_applyTabBarHiding((UIView *)self);
 }
 %end
 
@@ -1645,20 +1645,20 @@ static BOOL bh_hasAncestorWithDownloadTag(UIView *view, NSInteger tag) {
 - (void)layoutSubviews {
     %orig;
     if (![BHIManager downloadVideos]) return;
-    if (self.bounds.size.width < 180.0 || self.bounds.size.height < 140.0) {
-        UIView *old = [self viewWithTag:9991];
+    UIView *v = (UIView *)self;
+    if (v.bounds.size.width < 180.0 || v.bounds.size.height < 140.0) {
+        UIView *old = [v viewWithTag:9991];
         if (old) old.hidden = YES;
         return;
     }
-    // 如果处于 Reels 全屏容器内则交由 Reels 专属按钮处理，防止重复
-    if (bh_hasAncestorWithDownloadTag(self, 9993) || bh_hasAncestorWithDownloadTag(self, 9994)) {
-        UIView *old = [self viewWithTag:9991];
+    if (bh_hasAncestorWithDownloadTag(v, 9993) || bh_hasAncestorWithDownloadTag(v, 9994)) {
+        UIView *old = [v viewWithTag:9991];
         if (old) old.hidden = YES;
         return;
     }
     CGFloat sz = 34.0;
-    UIButton *btn = bh_ensureFloatingDownloadButton(self, 9991, sz);
-    btn.frame = CGRectMake(self.bounds.size.width - sz - 12.0, 12.0, sz, sz);
+    UIButton *btn = bh_ensureFloatingDownloadButton(v, 9991, sz);
+    btn.frame = CGRectMake(v.bounds.size.width - sz - 12.0, 12.0, sz, sz);
 }
 %end
 
@@ -1667,19 +1667,20 @@ static BOOL bh_hasAncestorWithDownloadTag(UIView *view, NSInteger tag) {
 - (void)layoutSubviews {
     %orig;
     if (![BHIManager downloadVideos]) return;
-    if (self.bounds.size.width < 180.0 || self.bounds.size.height < 140.0) {
-        UIView *old = [self viewWithTag:9992];
+    UIView *v = (UIView *)self;
+    if (v.bounds.size.width < 180.0 || v.bounds.size.height < 140.0) {
+        UIView *old = [v viewWithTag:9992];
         if (old) old.hidden = YES;
         return;
     }
-    if (bh_hasAncestorWithDownloadTag(self, 9993) || bh_hasAncestorWithDownloadTag(self, 9994)) {
-        UIView *old = [self viewWithTag:9992];
+    if (bh_hasAncestorWithDownloadTag(v, 9993) || bh_hasAncestorWithDownloadTag(v, 9994)) {
+        UIView *old = [v viewWithTag:9992];
         if (old) old.hidden = YES;
         return;
     }
     CGFloat sz = 34.0;
-    UIButton *btn = bh_ensureFloatingDownloadButton(self, 9992, sz);
-    btn.frame = CGRectMake(self.bounds.size.width - sz - 12.0, 12.0, sz, sz);
+    UIButton *btn = bh_ensureFloatingDownloadButton(v, 9992, sz);
+    btn.frame = CGRectMake(v.bounds.size.width - sz - 12.0, 12.0, sz, sz);
 }
 %end
 
@@ -1697,22 +1698,23 @@ static void bh_layoutReelsDownloadButton(UIView *view) {
 %hook IGSundialViewerControlsOverlayView
 - (void)layoutSubviews {
     %orig;
-    bh_layoutReelsDownloadButton(self);
+    bh_layoutReelsDownloadButton((UIView *)self);
 }
 %end
 
 %hook _TtC30IGSundialViewerControlsOverlay34IGSundialViewerControlsOverlayView
 - (void)layoutSubviews {
     %orig;
-    bh_layoutReelsDownloadButton(self);
+    bh_layoutReelsDownloadButton((UIView *)self);
 }
 %end
 
 %hook IGSundialViewerVideoCell
 - (void)layoutSubviews {
     %orig;
-    if (![self viewWithTag:9993]) {
-        bh_layoutReelsDownloadButton(self);
+    UIView *v = (UIView *)self;
+    if (![v viewWithTag:9993]) {
+        bh_layoutReelsDownloadButton(v);
     }
 }
 %end
@@ -1720,8 +1722,9 @@ static void bh_layoutReelsDownloadButton(UIView *view) {
 %hook IGSundialViewerPhotoCell
 - (void)layoutSubviews {
     %orig;
-    if (![self viewWithTag:9993]) {
-        bh_layoutReelsDownloadButton(self);
+    UIView *v = (UIView *)self;
+    if (![v viewWithTag:9993]) {
+        bh_layoutReelsDownloadButton(v);
     }
 }
 %end
@@ -1731,11 +1734,12 @@ static void bh_layoutReelsDownloadButton(UIView *view) {
 - (void)layoutSubviews {
     %orig;
     if (![BHIManager downloadVideos]) return;
-    if (self.bounds.size.width < 220.0 || self.bounds.size.height < 350.0) return;
+    UIView *v = (UIView *)self;
+    if (v.bounds.size.width < 220.0 || v.bounds.size.height < 350.0) return;
     CGFloat sz = 36.0;
-    CGFloat topInset = self.safeAreaInsets.top;
+    CGFloat topInset = v.safeAreaInsets.top;
     if (topInset < 20.0) topInset = 44.0;
-    UIButton *btn = bh_ensureFloatingDownloadButton(self, 9994, sz);
-    btn.frame = CGRectMake(self.bounds.size.width - sz - 14.0, topInset + 84.0, sz, sz);
+    UIButton *btn = bh_ensureFloatingDownloadButton(v, 9994, sz);
+    btn.frame = CGRectMake(v.bounds.size.width - sz - 14.0, topInset + 84.0, sz, sz);
 }
 %end
