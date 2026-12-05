@@ -1,3 +1,6 @@
+static void bh_hookAllTabBarClasses(void);
+static void bh_scanWindowsForTabBar(void);
+#import <objc/message.h>
 static void bh_initSideloadFix(void);
 #import <Security/Security.h>
 #import "InstagramHeaders.h"
@@ -1071,6 +1074,15 @@ static BOOL isAuthenticationShowed = FALSE;
 
 %ctor {
     bh_initSideloadFix();
+    bh_hookAllTabBarClasses();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        bh_hookAllTabBarClasses();
+        bh_scanWindowsForTabBar();
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        bh_hookAllTabBarClasses();
+        bh_scanWindowsForTabBar();
+    });
     // fakeGroupContainerURL = [NSURL fileURLWithPath:[NSHomeDirectory() stringByAppendingPathComponent:@"Documents/FakeGroupContainers"] isDirectory:YES];
     // loadKeychainAccessGroup();
     
@@ -1308,22 +1320,65 @@ static BOOL bh_isBetaOrLockoutVC(UIViewController *vc) {
 %end
 
 // ------------------------------------------------------------
-// 3. 真正隐藏底部栏 Reels 与私信（Direct）按钮（兼容 iOS 26 毛玻璃胶囊栏与 IGTabBar）
+// 3. 真正隐藏底部栏 Reels 与私信（Direct）按钮（v4：动态全类 Hook + 过滤毛玻璃高亮层）
 // ------------------------------------------------------------
 static id bh_safeReadKey(id obj, NSString *key);
 
 static const void *kBHOrigTabXKey = &kBHOrigTabXKey;
 static const void *kBHOrigSpanMinXKey = &kBHOrigSpanMinXKey;
 static const void *kBHOrigSpanMaxXKey = &kBHOrigSpanMaxXKey;
+static const void *kBHForceHiddenKey = &kBHForceHiddenKey;
+
+static BOOL bh_isUIViewSubclassSafe(Class cls) {
+    Class uiViewCls = [UIView class];
+    Class cur = cls;
+    int guard = 0;
+    while (cur && guard++ < 32) {
+        if (cur == uiViewCls) return YES;
+        cur = class_getSuperclass(cur);
+    }
+    return NO;
+}
+
+static BOOL bh_viewContainsImageView(UIView *v, int depth) {
+    if (!v || depth > 4) return NO;
+    if ([v isKindOfClass:[UIImageView class]]) {
+        UIImageView *iv = (UIImageView *)v;
+        if (iv.image != nil || (iv.bounds.size.width >= 14.0 && iv.bounds.size.height >= 14.0)) return YES;
+    }
+    for (UIView *sub in v.subviews) {
+        if (bh_viewContainsImageView(sub, depth + 1)) return YES;
+    }
+    return NO;
+}
+
+static BOOL bh_isDecorationOrGlassLayer(UIView *v) {
+    if (!v) return YES;
+    if ([v isKindOfClass:[UIControl class]]) return NO;
+    NSString *clsName = (NSStringFromClass([v class]) ?: @"").lowercaseString;
+    if ([clsName containsString:@"button"] || [clsName containsString:@"tabitem"]) return NO;
+    NSArray<NSString *> *skipWords = @[
+        @"backdrop", @"background", @"shadow", @"selection", @"indicator",
+        @"highlight", @"lens", @"platter", @"effect", @"border",
+        @"separator", @"divider", @"blur", @"mask", @"portal", @"pill", @"capsule", @"glass"
+    ];
+    for (NSString *w in skipWords) {
+        if ([clsName containsString:w]) return YES;
+    }
+    return NO;
+}
 
 static void bh_collectKnownTabButtons(UIView *root, NSMutableArray<UIView *> *outButtons) {
     for (UIView *sub in root.subviews) {
         NSString *clsName = NSStringFromClass([sub class]) ?: @"";
+        NSString *accId = (sub.accessibilityIdentifier ?: @"").lowercaseString;
         BOOL isKnown = [clsName containsString:@"IGTabBarButton"] ||
                        [clsName containsString:@"UITabBarButton"] ||
                        [clsName containsString:@"_UITabButton"] ||
-                       [clsName containsString:@"TabBarButton"];
-        if (isKnown && sub.frame.size.width >= 18.0 && sub.frame.size.height >= 18.0) {
+                       [clsName containsString:@"TabBarButton"] ||
+                       [accId hasSuffix:@"-tab"];
+        if (isKnown && sub.frame.size.width >= 18.0 && sub.frame.size.height >= 18.0 &&
+            sub.frame.size.width <= 145.0 && sub.frame.size.height <= 110.0) {
             [outButtons addObject:sub];
         } else if (sub.subviews.count > 0) {
             bh_collectKnownTabButtons(sub, outButtons);
@@ -1331,33 +1386,61 @@ static void bh_collectKnownTabButtons(UIView *root, NSMutableArray<UIView *> *ou
     }
 }
 
-static void bh_findHorizontalButtonRow(UIView *root, NSMutableArray<UIView *> *bestRow) {
-    if (bestRow.count >= 5) return;
-    NSMutableArray<UIView *> *row = [NSMutableArray array];
-    for (UIView *sub in root.subviews) {
-        if (sub.alpha <= 0.01 && !objc_getAssociatedObject(sub, kBHOrigTabXKey)) continue;
-        CGRect f = sub.frame;
-        if (f.size.width >= 24.0 && f.size.width <= 135.0 &&
-            f.size.height >= 24.0 && f.size.height <= 95.0) {
-            [row addObject:sub];
-        }
-    }
-    if (row.count == 5 || (row.count == 4 && bestRow.count < 4)) {
-        CGFloat minY = CGFLOAT_MAX, maxY = -CGFLOAT_MAX;
-        for (UIView *v in row) {
-            CGFloat cy = CGRectGetMidY(v.frame);
-            if (cy < minY) minY = cy;
-            if (cy > maxY) maxY = cy;
-        }
-        if ((maxY - minY) <= 16.0) {
+static void bh_findInteractiveTabRow(UIView *root, NSMutableArray<UIView *> *bestRow) {
+    if (bestRow.count == 5) return;
+
+    // 兼容 UICollectionView 渲染的底部栏
+    if ([root isKindOfClass:[UICollectionView class]] && root.bounds.size.height <= 115.0 && root.bounds.size.width >= 180.0) {
+        NSArray<UICollectionViewCell *> *cells = [(UICollectionView *)root visibleCells];
+        if (cells.count == 5) {
             [bestRow removeAllObjects];
-            [bestRow addObjectsFromArray:row];
-            if (bestRow.count == 5) return;
+            [bestRow addObjectsFromArray:cells];
+            return;
         }
     }
+
+    NSMutableArray<UIView *> *candidates = [NSMutableArray array];
+    for (UIView *sub in root.subviews) {
+        BOOL wasLocked = [objc_getAssociatedObject(sub, kBHForceHiddenKey) boolValue];
+        if (!wasLocked && (sub.hidden || sub.alpha <= 0.01)) continue;
+        if (bh_isDecorationOrGlassLayer(sub)) continue;
+        CGRect f = sub.frame;
+        if (f.size.width < 22.0 || f.size.width > 135.0 || f.size.height < 22.0 || f.size.height > 95.0) continue;
+
+        BOOL looksInteractive = [sub isKindOfClass:[UIControl class]] ||
+                                sub.gestureRecognizers.count > 0 ||
+                                sub.accessibilityIdentifier.length > 0 ||
+                                sub.accessibilityLabel.length > 0 ||
+                                bh_viewContainsImageView(sub, 0);
+        if (looksInteractive) {
+            [candidates addObject:sub];
+        }
+    }
+
+    // 从候选视图中找处于同一水平行（midY 差 <= 18pt）的 5 个图标（自动排除毛玻璃高亮滑块等额外层）
+    if (candidates.count >= 4) {
+        for (UIView *anchor in candidates) {
+            CGFloat ay = CGRectGetMidY(anchor.frame);
+            NSMutableArray<UIView *> *sameRow = [NSMutableArray array];
+            for (UIView *c in candidates) {
+                if (fabs(CGRectGetMidY(c.frame) - ay) <= 18.0) {
+                    [sameRow addObject:c];
+                }
+            }
+            if (sameRow.count == 5) {
+                [bestRow removeAllObjects];
+                [bestRow addObjectsFromArray:sameRow];
+                return;
+            } else if (sameRow.count == 4 && bestRow.count < 4) {
+                [bestRow removeAllObjects];
+                [bestRow addObjectsFromArray:sameRow];
+            }
+        }
+    }
+
     for (UIView *sub in root.subviews) {
         if (sub.subviews.count > 0) {
-            bh_findHorizontalButtonRow(sub, bestRow);
+            bh_findInteractiveTabRow(sub, bestRow);
             if (bestRow.count == 5) return;
         }
     }
@@ -1371,7 +1454,7 @@ static NSString *bh_tabButtonSignature(UIView *btn) {
         NSString *t = [(UIButton *)btn currentTitle];
         if (t.length) [sig appendFormat:@" %@ ", t];
     }
-    for (NSString *k in @[@"config", @"_config", @"item", @"_item", @"tabItem"]) {
+    for (NSString *k in @[@"config", @"_config", @"item", @"_item", @"tabItem", @"barItem"]) {
         id obj = bh_safeReadKey(btn, k);
         if (obj) {
             for (NSString *subK in @[@"accessibilityIdentifier", @"accessibilityLabel", @"identifier", @"title"]) {
@@ -1398,11 +1481,31 @@ static void bh_applyTabBarHiding(UIView *tabBar, BOOL allowIndexFallback) {
     bh_collectKnownTabButtons(tabBar, buttons);
     if (buttons.count < 4) {
         [buttons removeAllObjects];
-        bh_findHorizontalButtonRow(tabBar, buttons);
+        bh_findInteractiveTabRow(tabBar, buttons);
     }
     if (buttons.count < 3) return;
 
-    // 首次记录原始 x 坐标，避免重复 layoutSubviews 时顺序漂移
+    // 只保留同一父视图下数量最多的一组按钮，避免混入嵌套子视图
+    if (buttons.count > 5) {
+        NSMapTable<UIView *, NSMutableArray<UIView *> *> *groups = [NSMapTable weakToStrongObjectsMapTable];
+        for (UIView *b in buttons) {
+            if (!b.superview) continue;
+            NSMutableArray *arr = [groups objectForKey:b.superview];
+            if (!arr) {
+                arr = [NSMutableArray array];
+                [groups setObject:arr forKey:b.superview];
+            }
+            [arr addObject:b];
+        }
+        NSMutableArray<UIView *> *picked = nil;
+        for (UIView *key in groups) {
+            NSMutableArray *arr = [groups objectForKey:key];
+            if (arr.count == 5) { picked = arr; break; }
+            if (!picked || arr.count > picked.count) picked = arr;
+        }
+        if (picked.count >= 3) buttons = picked;
+    }
+
     for (UIView *btn in buttons) {
         if (!objc_getAssociatedObject(btn, kBHOrigTabXKey) && btn.frame.size.width > 1.0) {
             objc_setAssociatedObject(btn, kBHOrigTabXKey, @(btn.frame.origin.x), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -1415,7 +1518,6 @@ static void bh_applyTabBarHiding(UIView *tabBar, BOOL allowIndexFallback) {
         return [xa compare:xb];
     }];
 
-    // 记录按钮行原始左右边界
     UIView *parent = buttons.firstObject.superview;
     if (parent && !objc_getAssociatedObject(parent, kBHOrigSpanMinXKey)) {
         CGFloat minX = CGFLOAT_MAX, maxX = 0.0;
@@ -1466,10 +1568,12 @@ static void bh_applyTabBarHiding(UIView *tabBar, BOOL allowIndexFallback) {
         UIView *btn = buttons[i];
         BOOL shouldHide = (hideReels && (NSInteger)i == reelsIdx) || (hideDM && (NSInteger)i == dmIdx);
         if (shouldHide) {
+            objc_setAssociatedObject(btn, kBHForceHiddenKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             btn.hidden = YES;
             btn.alpha = 0.0;
             btn.userInteractionEnabled = NO;
         } else {
+            objc_setAssociatedObject(btn, kBHForceHiddenKey, @NO, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
             btn.hidden = NO;
             btn.alpha = 1.0;
             btn.userInteractionEnabled = YES;
@@ -1477,49 +1581,194 @@ static void bh_applyTabBarHiding(UIView *tabBar, BOOL allowIndexFallback) {
         }
     }
 
-    if ((hideReels || hideDM) && visibleButtons.count > 0 && visibleButtons.count < buttons.count && parent && ![parent isKindOfClass:[UIStackView class]]) {
-        NSNumber *minNum = objc_getAssociatedObject(parent, kBHOrigSpanMinXKey);
-        NSNumber *maxNum = objc_getAssociatedObject(parent, kBHOrigSpanMaxXKey);
-        CGFloat startX = minNum ? minNum.doubleValue : 0.0;
-        CGFloat endX = maxNum ? maxNum.doubleValue : parent.bounds.size.width;
-        CGFloat spanW = endX - startX;
-        if (spanW < 100.0) {
-            startX = 0.0;
-            spanW = parent.bounds.size.width;
-        }
-        if (spanW > 100.0) {
-            CGFloat slotW = spanW / (CGFloat)visibleButtons.count;
-            for (NSUInteger i = 0; i < visibleButtons.count; i++) {
-                UIView *btn = visibleButtons[i];
-                CGRect f = btn.frame;
-                if (f.size.width < 10.0) f.size.width = slotW;
-                f.origin.x = round(startX + slotW * i + (slotW - f.size.width) * 0.5);
-                btn.frame = f;
+    if ((hideReels || hideDM) && visibleButtons.count > 0 && visibleButtons.count < buttons.count && parent) {
+        if ([parent isKindOfClass:[UIStackView class]]) {
+            [parent setNeedsLayout];
+        } else {
+            NSNumber *minNum = objc_getAssociatedObject(parent, kBHOrigSpanMinXKey);
+            NSNumber *maxNum = objc_getAssociatedObject(parent, kBHOrigSpanMaxXKey);
+            CGFloat startX = minNum ? minNum.doubleValue : 0.0;
+            CGFloat endX = maxNum ? maxNum.doubleValue : parent.bounds.size.width;
+            CGFloat spanW = endX - startX;
+            if (spanW < 100.0) {
+                startX = 0.0;
+                spanW = parent.bounds.size.width;
+            }
+            if (spanW > 100.0) {
+                CGFloat slotW = spanW / (CGFloat)visibleButtons.count;
+                for (NSUInteger i = 0; i < visibleButtons.count; i++) {
+                    UIView *btn = visibleButtons[i];
+                    CGRect f = btn.frame;
+                    if (f.size.width < 10.0) f.size.width = slotW;
+                    f.origin.x = round(startX + slotW * i + (slotW - f.size.width) * 0.5);
+                    btn.frame = f;
+                }
             }
         }
     }
 }
 
+static void bh_tryHideIfBottomTabBar(UIView *v) {
+    if (!v) return;
+    if (![BHIManager hideReelsTab] && ![BHIManager hideDMTab]) return;
+    if (v.bounds.size.width < 180.0 || v.bounds.size.height < 32.0 || v.bounds.size.height > 145.0) return;
+
+    BOOL isBottom = NO;
+    if (v.window) {
+        CGRect winRect = [v convertRect:v.bounds toView:v.window];
+        if (CGRectGetMaxY(winRect) >= v.window.bounds.size.height - 145.0 &&
+            winRect.origin.y >= v.window.bounds.size.height - 175.0) {
+            isBottom = YES;
+        }
+    } else {
+        NSString *cn = NSStringFromClass([v class]) ?: @"";
+        if ([cn containsString:@"IGTabBar"] || [cn containsString:@"UITabBar"]) {
+            isBottom = YES;
+        }
+    }
+    if (isBottom) {
+        bh_applyTabBarHiding(v, YES);
+    }
+}
+
+static void bh_scanSubtreeForBottomTabBar(UIView *root, UIWindow *win, int depth) {
+    if (!root || depth > 7 || root.hidden || root.alpha <= 0.01) return;
+    CGRect f = root.bounds;
+    if (f.size.width >= 180.0 && f.size.height >= 34.0 && f.size.height <= 125.0) {
+        CGRect wr = [root convertRect:f toView:win];
+        if (CGRectGetMaxY(wr) >= win.bounds.size.height - 140.0 &&
+            wr.origin.y >= win.bounds.size.height - 165.0) {
+            bh_applyTabBarHiding(root, YES);
+        }
+    }
+    for (UIView *sub in root.subviews) {
+        bh_scanSubtreeForBottomTabBar(sub, win, depth + 1);
+    }
+}
+
+static void bh_scanWindowsForTabBar(void) {
+    if (![BHIManager hideReelsTab] && ![BHIManager hideDMTab]) return;
+    for (UIScene *scene in [UIApplication sharedApplication].connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        for (UIWindow *win in [(UIWindowScene *)scene windows]) {
+            if (win.hidden || win.alpha <= 0.01) continue;
+            bh_scanSubtreeForBottomTabBar(win, win, 0);
+        }
+    }
+}
+
+static void bh_hookLayoutSubviewsDirect(Class cls) {
+    if (!cls || !bh_isUIViewSubclassSafe(cls)) return;
+    static NSMutableSet<NSString *> *hookedClasses = nil;
+    if (!hookedClasses) hookedClasses = [NSMutableSet set];
+    const char *rawName = class_getName(cls);
+    if (!rawName) return;
+    NSString *clsName = [NSString stringWithUTF8String:rawName];
+    if (!clsName || [hookedClasses containsObject:clsName]) return;
+
+    SEL layoutSel = @selector(layoutSubviews);
+    unsigned int mCount = 0;
+    Method *methods = class_copyMethodList(cls, &mCount);
+    Method targetMethod = NULL;
+    if (methods) {
+        for (unsigned int j = 0; j < mCount; j++) {
+            if (method_getName(methods[j]) == layoutSel) {
+                targetMethod = methods[j];
+                break;
+            }
+        }
+        free(methods);
+    }
+    if (!targetMethod) return;
+
+    [hookedClasses addObject:clsName];
+    IMP origImp = method_getImplementation(targetMethod);
+    IMP newImp = imp_implementationWithBlock(^(id _self) {
+        ((void(*)(id, SEL))origImp)(_self, layoutSel);
+        if ([_self isKindOfClass:[UIView class]]) {
+            bh_tryHideIfBottomTabBar((UIView *)_self);
+        }
+    });
+    method_setImplementation(targetMethod, newImp);
+}
+
+static void bh_hookAllTabBarClasses(void) {
+    unsigned int clsCount = 0;
+    Class *classes = objc_copyClassList(&clsCount);
+    if (!classes) return;
+    for (unsigned int i = 0; i < clsCount; i++) {
+        Class cls = classes[i];
+        const char *name = class_getName(cls);
+        if (!name) continue;
+        if (!strstr(name, "TabBar") && !strstr(name, "BottomBar") && !strstr(name, "TabDock")) continue;
+        if ((strstr(name, "Button") && !strstr(name, "Container")) || strstr(name, "Item") || strstr(name, "Badge") ||
+            strstr(name, "Tooltip") || strstr(name, "Picker") || strstr(name, "Scrollable") ||
+            strstr(name, "DirectLightweight") || strstr(name, "Controller")) continue;
+        bh_hookLayoutSubviewsDirect(cls);
+    }
+    free(classes);
+}
+
+%hook IGTabBarButton
+- (void)setHidden:(BOOL)hidden {
+    if ([objc_getAssociatedObject(self, kBHForceHiddenKey) boolValue]) {
+        %orig(YES);
+        return;
+    }
+    %orig;
+}
+- (void)setAlpha:(CGFloat)alpha {
+    if ([objc_getAssociatedObject(self, kBHForceHiddenKey) boolValue]) {
+        %orig(0.0);
+        return;
+    }
+    %orig;
+}
+%end
+
+%hook UITabBarButton
+- (void)setHidden:(BOOL)hidden {
+    if ([objc_getAssociatedObject(self, kBHForceHiddenKey) boolValue]) {
+        %orig(YES);
+        return;
+    }
+    %orig;
+}
+- (void)setAlpha:(CGFloat)alpha {
+    if ([objc_getAssociatedObject(self, kBHForceHiddenKey) boolValue]) {
+        %orig(0.0);
+        return;
+    }
+    %orig;
+}
+%end
+
 %hook IGTabBar
 - (void)layoutSubviews {
     %orig;
-    bh_applyTabBarHiding((UIView *)self, YES);
+    bh_tryHideIfBottomTabBar((UIView *)self);
 }
 %end
 
 %hook UITabBar
 - (void)layoutSubviews {
     %orig;
-    UIView *v = (UIView *)self;
-    if (v.bounds.size.width < 180.0) return;
-    BOOL isBottomMainBar = NO;
-    if (v.window) {
-        CGRect winRect = [v convertRect:v.bounds toView:v.window];
-        if (CGRectGetMaxY(winRect) >= v.window.bounds.size.height - 135.0) {
-            isBottomMainBar = YES;
-        }
+    bh_tryHideIfBottomTabBar((UIView *)self);
+}
+%end
+
+%hook UITabBarController
+- (void)viewDidLayoutSubviews {
+    %orig;
+    if (![BHIManager hideReelsTab] && ![BHIManager hideDMTab]) return;
+    UIViewController *vc = (UIViewController *)self;
+    if (vc.view.window) {
+        bh_scanSubtreeForBottomTabBar(vc.view, vc.view.window, 0);
     }
-    bh_applyTabBarHiding(v, isBottomMainBar);
+}
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    bh_scanWindowsForTabBar();
 }
 %end
 
@@ -1528,29 +1777,18 @@ static void bh_applyTabBarHiding(UIView *tabBar, BOOL allowIndexFallback) {
     %orig;
     if (![BHIManager hideReelsTab] && ![BHIManager hideDMTab]) return;
     UIViewController *vc = (UIViewController *)self;
-    UIView *rootView = vc.view;
-    if (!rootView) return;
-
-    for (NSString *k in @[@"tabBar", @"_tabBar", @"customTabBar", @"_customTabBar"]) {
-        id bar = bh_safeReadKey(self, k);
-        if ([bar isKindOfClass:[UIView class]]) {
-            bh_applyTabBarHiding((UIView *)bar, YES);
-        }
+    if (vc.view.window) {
+        bh_scanSubtreeForBottomTabBar(vc.view, vc.view.window, 0);
     }
-    CGFloat rootH = rootView.bounds.size.height;
-    for (UIView *sub in rootView.subviews) {
-        if (sub.hidden || sub.alpha <= 0.01) continue;
-        CGRect f = sub.frame;
-        if (f.size.width >= 180.0 && f.size.height >= 36.0 && f.size.height <= 135.0 &&
-            CGRectGetMaxY(f) >= rootH - 135.0) {
-            bh_applyTabBarHiding(sub, YES);
-        }
-    }
+}
+- (void)viewDidAppear:(BOOL)animated {
+    %orig;
+    bh_scanWindowsForTabBar();
 }
 %end
 
 // ------------------------------------------------------------
-// 4. 全场景通用下载管理器（同步移出临时文件 + 文件头自动校准后缀）
+// 4. 全场景通用下载管理器（同步移出临时文件 + 单图 IGListAdapter/同组 UFI 精准提取）
 // ------------------------------------------------------------
 static NSString *bh_detectExtensionForFile(NSURL *fileURL, NSString *fallbackExt) {
     NSString *ext = fallbackExt ?: @"";
@@ -1596,7 +1834,6 @@ static NSString *bh_detectExtensionForFile(NSURL *fileURL, NSString *fallbackExt
     });
 }
 - (void)downloadDidFinish:(NSURL *)filePath Filename:(NSString *)fileName {
-    // 关键修复：必须在回调返回前同步移出 NSURLSession 临时文件，否则系统会立刻删除它
     NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
     NSString *rawExt = (fileExtension.length > 0) ? fileExtension : (fileName.pathExtension.length > 0 ? fileName.pathExtension : filePath.pathExtension);
     NSFileManager *fm = [NSFileManager defaultManager];
@@ -1605,14 +1842,10 @@ static NSString *bh_detectExtensionForFile(NSURL *fileURL, NSString *fallbackExt
     BOOL saved = NO;
     if (filePath) {
         saved = [fm moveItemAtURL:filePath toURL:tmpDest error:nil];
-        if (!saved) {
-            saved = [fm copyItemAtURL:filePath toURL:tmpDest error:nil];
-        }
+        if (!saved) saved = [fm copyItemAtURL:filePath toURL:tmpDest error:nil];
         if (!saved) {
             NSData *rawData = [NSData dataWithContentsOfURL:filePath];
-            if (rawData.length > 0) {
-                saved = [rawData writeToURL:tmpDest atomically:YES];
-            }
+            if (rawData.length > 0) saved = [rawData writeToURL:tmpDest atomically:YES];
         }
     }
 
@@ -1647,10 +1880,17 @@ static id bh_safeReadKey(id obj, NSString *key) {
     if (!obj || !key.length) return nil;
     SEL sel = NSSelectorFromString(key);
     if ([obj respondsToSelector:sel]) {
-        @try {
-            return [obj valueForKey:key];
-        } @catch (NSException *e) {
-            return nil;
+        Method m = class_getInstanceMethod([obj class], sel);
+        if (m && method_getNumberOfArguments(m) == 2) {
+            char retType[16] = {0};
+            method_getReturnType(m, retType, sizeof(retType));
+            if (retType[0] == '@') {
+                @try {
+                    return [obj valueForKey:key];
+                } @catch (NSException *e) {
+                    return nil;
+                }
+            }
         }
     }
     Ivar ivar = class_getInstanceVariable([obj class], key.UTF8String);
@@ -1658,7 +1898,7 @@ static id bh_safeReadKey(id obj, NSString *key) {
         const char *enc = ivar_getTypeEncoding(ivar);
         if (enc && enc[0] == '@') {
             @try {
-                return object_getIvar(obj, ivar);
+                return [obj valueForKey:key];
             } @catch (NSException *e) {
                 return nil;
             }
@@ -1679,6 +1919,32 @@ static BOOL bh_isMediaCandidate(id obj) {
     return NO;
 }
 
+static id bh_scanPropertiesForMedia(id obj) {
+    if (!obj) return nil;
+    const char *cn = class_getName([obj class]);
+    if (!cn || (strncmp(cn, "IG", 2) != 0 && strncmp(cn, "_Tt", 3) != 0)) return nil;
+
+    unsigned int pCount = 0;
+    objc_property_t *props = class_copyPropertyList([obj class], &pCount);
+    if (!props) return nil;
+    id found = nil;
+    for (unsigned int i = 0; i < pCount; i++) {
+        const char *pname = property_getName(props[i]);
+        if (!pname) continue;
+        NSString *key = [NSString stringWithUTF8String:pname];
+        NSString *low = key.lowercaseString;
+        if ([low containsString:@"media"] || [low containsString:@"post"] || [low containsString:@"feeditem"]) {
+            id val = bh_safeReadKey(obj, key);
+            if (bh_isMediaCandidate(val)) {
+                found = val;
+                break;
+            }
+        }
+    }
+    free(props);
+    return found;
+}
+
 static id bh_findMediaInObject(id obj, int depth, NSMutableSet *visited) {
     if (!obj || depth > 3) return nil;
     NSValue *ptr = [NSValue valueWithNonretainedObject:obj];
@@ -1688,7 +1954,8 @@ static id bh_findMediaInObject(id obj, int depth, NSMutableSet *visited) {
     if (bh_isMediaCandidate(obj)) return obj;
 
     NSArray<NSString *> *directKeys = @[
-        @"media", @"_media", @"feedItem", @"_feedItem",
+        @"media", @"_media", @"post", @"_post", @"feedItem", @"_feedItem",
+        @"feedPost", @"_feedPost", @"mediaObject", @"_mediaObject",
         @"currentMedia", @"currentStoryItem", @"storyItem", @"_storyItem",
         @"item", @"_item"
     ];
@@ -1697,10 +1964,13 @@ static id bh_findMediaInObject(id obj, int depth, NSMutableSet *visited) {
         if (bh_isMediaCandidate(val)) return val;
     }
 
+    id propMedia = bh_scanPropertiesForMedia(obj);
+    if (propMedia) return propMedia;
+
     if (depth < 3) {
         NSArray<NSString *> *nestedKeys = @[
             @"viewModel", @"_viewModel", @"delegate", @"_delegate",
-            @"sectionController", @"_sectionController",
+            @"sectionController", @"_sectionController", @"mediaDelegate",
             @"video", @"model", @"_model", @"dataSource", @"overlayView", @"controlsOverlay"
         ];
         for (NSString *k in nestedKeys) {
@@ -1714,21 +1984,98 @@ static id bh_findMediaInObject(id obj, int depth, NSMutableSet *visited) {
     return nil;
 }
 
+static id bh_findMediaFromCollectionSection(UICollectionViewCell *cell, UICollectionView *cv, NSMutableSet *visited) {
+    if (!cell || !cv) return nil;
+    NSIndexPath *ip = [cv indexPathForCell:cell];
+
+    // 1. 直接查询 IGListAdapter 的 objectAtSection: 和 sectionControllerForSection:（单图帖 100% 命中）
+    if (ip) {
+        NSMutableArray *adapters = [NSMutableArray array];
+        if (cv.dataSource) [adapters addObject:cv.dataSource];
+        if (cv.delegate && cv.delegate != cv.dataSource) [adapters addObject:cv.delegate];
+
+        SEL objAtSecSel = @selector(objectAtSection:);
+        SEL scAtSecSel = @selector(sectionControllerForSection:);
+
+        for (id raw in adapters) {
+            NSMutableArray *targets = [NSMutableArray arrayWithObject:raw];
+            for (NSString *tk in @[@"_target", @"target", @"_collectionViewTarget", @"_adapter", @"adapter"]) {
+                id unwrapped = bh_safeReadKey(raw, tk);
+                if (unwrapped && ![targets containsObject:unwrapped]) [targets addObject:unwrapped];
+            }
+            for (id t in targets) {
+                if ([t respondsToSelector:objAtSecSel]) {
+                    @try {
+                        id secObj = ((id(*)(id, SEL, NSInteger))objc_msgSend)(t, objAtSecSel, ip.section);
+                        id m = bh_findMediaInObject(secObj, 0, visited);
+                        if (m) return m;
+                    } @catch (NSException *e) {}
+                }
+                if ([t respondsToSelector:scAtSecSel]) {
+                    @try {
+                        id sc = ((id(*)(id, SEL, NSInteger))objc_msgSend)(t, scAtSecSel, ip.section);
+                        id m = bh_findMediaInObject(sc, 0, visited);
+                        if (m) return m;
+                    } @catch (NSException *e) {}
+                }
+            }
+        }
+
+        // 2. 同 Section 兄弟 Cell 查找（直接命中已验证可用的 IGFeedItemUFICell -> delegate -> _media）
+        for (UICollectionViewCell *sib in cv.visibleCells) {
+            NSIndexPath *sibIP = [cv indexPathForCell:sib];
+            if (!sibIP || sibIP.section != ip.section) continue;
+            id m = bh_findMediaInObject(sib, 0, visited);
+            if (m) return m;
+            // 进一步检查兄弟 Cell 内的 UFI 视图
+            for (UIView *sub in sib.contentView.subviews) {
+                id sm = bh_findMediaInObject(sub, 0, visited);
+                if (sm) return sm;
+            }
+        }
+    }
+    return nil;
+}
+
+static void bh_findLargestImage(UIView *v, UIImage *__strong *bestImg, CGFloat *bestArea, int depth) {
+    if (!v || depth > 6) return;
+    if ([v isKindOfClass:[UIImageView class]]) {
+        UIImage *img = [(UIImageView *)v image];
+        if (img) {
+            CGFloat area = img.size.width * img.size.height;
+            if (area > *bestArea && img.size.width >= 150.0 && img.size.height >= 150.0) {
+                *bestArea = area;
+                *bestImg = img;
+            }
+        }
+    }
+    for (UIView *sub in v.subviews) {
+        bh_findLargestImage(sub, bestImg, bestArea, depth + 1);
+    }
+}
+
 static id bh_extractMediaAndIndex(UIView *startView, NSInteger *outIndex) {
     if (outIndex) *outIndex = 0;
     NSMutableSet *visited = [NSMutableSet set];
     id foundMedia = nil;
     BOOL gotIndex = NO;
 
+    UICollectionViewCell *outerFeedCell = nil;
+    UICollectionView *outerFeedCV = nil;
+
     UIResponder *cur = startView;
-    for (int step = 0; step < 18 && cur; step++) {
+    for (int step = 0; step < 20 && cur; step++) {
         if (!gotIndex) {
             for (NSString *idxKey in @[@"pageControlCurrentPage", @"currentPage", @"currentCarouselIndex", @"currentIndex"]) {
-                id idxObj = bh_safeReadKey(cur, idxKey);
-                if ([idxObj isKindOfClass:[NSNumber class]]) {
-                    if (outIndex) *outIndex = [idxObj integerValue];
-                    gotIndex = YES;
-                    break;
+                if ([cur respondsToSelector:NSSelectorFromString(idxKey)]) {
+                    @try {
+                        id idxObj = [cur valueForKey:idxKey];
+                        if ([idxObj isKindOfClass:[NSNumber class]]) {
+                            if (outIndex) *outIndex = [idxObj integerValue];
+                            gotIndex = YES;
+                            break;
+                        }
+                    } @catch (NSException *e) {}
                 }
             }
             if (!gotIndex && [cur isKindOfClass:[UICollectionViewCell class]]) {
@@ -1747,6 +2094,14 @@ static id bh_extractMediaAndIndex(UIView *startView, NSInteger *outIndex) {
             }
         }
 
+        if ([cur isKindOfClass:[UICollectionViewCell class]]) {
+            UIView *sv = [(UIView *)cur superview];
+            if ([sv isKindOfClass:[UICollectionView class]]) {
+                outerFeedCell = (UICollectionViewCell *)cur;
+                outerFeedCV = (UICollectionView *)sv;
+            }
+        }
+
         if (!foundMedia) {
             foundMedia = bh_findMediaInObject(cur, 0, visited);
         }
@@ -1754,9 +2109,18 @@ static id bh_extractMediaAndIndex(UIView *startView, NSInteger *outIndex) {
         cur = [cur nextResponder];
     }
 
+    // 单图帖核心补救：通过外层 UICollectionView 的 IGListAdapter / 同组 UFI Cell 精确提取 IGMedia
+    if (!foundMedia && outerFeedCell && outerFeedCV) {
+        foundMedia = bh_findMediaFromCollectionSection(outerFeedCell, outerFeedCV, visited);
+    }
+
     if (!foundMedia) {
         UIView *v = startView;
         for (int step = 0; step < 15 && v; step++) {
+            if ([v isKindOfClass:[UICollectionViewCell class]] && [v.superview isKindOfClass:[UICollectionView class]]) {
+                foundMedia = bh_findMediaFromCollectionSection((UICollectionViewCell *)v, (UICollectionView *)v.superview, visited);
+                if (foundMedia) break;
+            }
             foundMedia = bh_findMediaInObject(v, 0, visited);
             if (foundMedia) break;
             v = v.superview;
@@ -1769,16 +2133,33 @@ static void bh_triggerDownloadFromView(UIView *sourceView) {
     NSInteger pageIdx = 0;
     id media = bh_extractMediaAndIndex(sourceView, &pageIdx);
     UIViewController *topVC = topMostController();
-    if (!media) {
-        UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:@"BHInstagram" message:@"未识别到当前媒体，请滑动一下后重试" preferredStyle:UIAlertControllerStyleAlert];
-        [errAlert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleCancel handler:nil]];
-        [topVC presentViewController:errAlert animated:YES completion:nil];
-        return;
+    if (media) {
+        UIAlertController *alert = showDownloadMediaAlert((IGMedia *)media, [BHUniversalDownloadHandler shared], pageIdx);
+        if (alert) {
+            [topVC presentViewController:alert animated:YES completion:nil];
+            return;
+        }
     }
-    UIAlertController *alert = showDownloadMediaAlert((IGMedia *)media, [BHUniversalDownloadHandler shared], pageIdx);
-    if (alert) {
-        [topVC presentViewController:alert animated:YES completion:nil];
+
+    // 单图最终兜底：直接提取当前画面已加载的高清 UIImage 保存
+    UIImage *fallbackImg = nil;
+    CGFloat bestArea = 0.0;
+    bh_findLargestImage(sourceView, &fallbackImg, &bestArea, 0);
+    if (fallbackImg) {
+        NSData *jpegData = UIImageJPEGRepresentation(fallbackImg, 0.98);
+        if (jpegData.length > 0) {
+            NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSURL *outURL = [[NSURL fileURLWithPath:docPath] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.jpg", NSUUID.UUID.UUIDString]];
+            if ([jpegData writeToURL:outURL atomically:YES]) {
+                [BHIManager showSaveVC:outURL];
+                return;
+            }
+        }
     }
+
+    UIAlertController *errAlert = [UIAlertController alertControllerWithTitle:@"BHInstagram" message:@"未识别到当前媒体，请滑动一下后重试" preferredStyle:UIAlertControllerStyleAlert];
+    [errAlert addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleCancel handler:nil]];
+    [topVC presentViewController:errAlert animated:YES completion:nil];
 }
 
 static UIButton *bh_ensureFloatingDownloadButton(UIView *container, NSInteger tag, CGFloat size) {
@@ -1865,7 +2246,7 @@ static BOOL bh_hasAncestorWithDownloadTag(UIView *view, NSInteger tag) {
 }
 %end
 
-// 4.3 Reels 全屏视频/图片/轮播专属置顶下载键（位于右上角 "+" 按钮下方留出间距）
+// 4.3 Reels 全屏视频/图片/轮播专属置顶下载键
 static void bh_layoutReelsDownloadButton(UIView *view) {
     if (![BHIManager downloadVideos]) return;
     if (view.bounds.size.width < 220.0 || view.bounds.size.height < 350.0) return;
