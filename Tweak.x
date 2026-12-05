@@ -1898,7 +1898,7 @@ static id bh_safeReadKey(id obj, NSString *key) {
         const char *enc = ivar_getTypeEncoding(ivar);
         if (enc && enc[0] == '@') {
             @try {
-                return [obj valueForKey:key];
+                return object_getIvar(obj, ivar);
             } @catch (NSException *e) {
                 return nil;
             }
@@ -1907,131 +1907,158 @@ static id bh_safeReadKey(id obj, NSString *key) {
     return nil;
 }
 
-static BOOL bh_isMediaCandidate(id obj) {
+static BOOL bh_isRealIGMedia(id obj) {
     if (!obj) return NO;
     Class mediaCls = objc_getClass("IGMedia");
-    if (mediaCls && [obj isKindOfClass:mediaCls]) return YES;
-    if ([obj respondsToSelector:@selector(video)] || [obj respondsToSelector:@selector(photo)]) {
-        if ([obj respondsToSelector:@selector(pk)] || [obj respondsToSelector:@selector(mediaType)] || [obj respondsToSelector:@selector(carouselMedias)]) {
-            return YES;
-        }
-    }
+    if (mediaCls) return [obj isKindOfClass:mediaCls];
     return NO;
 }
 
-static id bh_scanPropertiesForMedia(id obj) {
-    if (!obj) return nil;
-    const char *cn = class_getName([obj class]);
-    if (!cn || (strncmp(cn, "IG", 2) != 0 && strncmp(cn, "_Tt", 3) != 0)) return nil;
-
-    unsigned int pCount = 0;
-    objc_property_t *props = class_copyPropertyList([obj class], &pCount);
-    if (!props) return nil;
-    id found = nil;
-    for (unsigned int i = 0; i < pCount; i++) {
-        const char *pname = property_getName(props[i]);
-        if (!pname) continue;
-        NSString *key = [NSString stringWithUTF8String:pname];
-        NSString *low = key.lowercaseString;
-        if ([low containsString:@"media"] || [low containsString:@"post"] || [low containsString:@"feeditem"]) {
-            id val = bh_safeReadKey(obj, key);
-            if (bh_isMediaCandidate(val)) {
-                found = val;
-                break;
-            }
-        }
+static UIAlertController *bh_buildValidAlert(id media, NSInteger pageIdx) {
+    if (!bh_isRealIGMedia(media)) return nil;
+    UIAlertController *alert = nil;
+    @try {
+        alert = showDownloadMediaAlert((IGMedia *)media, [BHUniversalDownloadHandler shared], pageIdx);
+    } @catch (NSException *e) {
+        alert = nil;
     }
-    free(props);
-    return found;
+    if (alert && alert.actions.count > 1) return alert;
+
+    if (pageIdx != 0) {
+        @try {
+            alert = showDownloadMediaAlert((IGMedia *)media, [BHUniversalDownloadHandler shared], 0);
+        } @catch (NSException *e) {
+            alert = nil;
+        }
+        if (alert && alert.actions.count > 1) return alert;
+    }
+    return nil;
 }
 
-static id bh_findMediaInObject(id obj, int depth, NSMutableSet *visited) {
+static UIAlertController *bh_findValidAlertInObject(id obj, NSInteger pageIdx, int depth, NSMutableSet *visited) {
     if (!obj || depth > 3) return nil;
     NSValue *ptr = [NSValue valueWithNonretainedObject:obj];
     if ([visited containsObject:ptr]) return nil;
     [visited addObject:ptr];
 
-    if (bh_isMediaCandidate(obj)) return obj;
+    if (bh_isRealIGMedia(obj)) {
+        return bh_buildValidAlert(obj, pageIdx);
+    }
 
     NSArray<NSString *> *directKeys = @[
-        @"media", @"_media", @"post", @"_post", @"feedItem", @"_feedItem",
-        @"feedPost", @"_feedPost", @"mediaObject", @"_mediaObject",
+        @"media", @"_media", @"feedItem", @"_feedItem",
         @"currentMedia", @"currentStoryItem", @"storyItem", @"_storyItem",
-        @"item", @"_item"
+        @"post", @"_post", @"item", @"_item"
     ];
     for (NSString *k in directKeys) {
         id val = bh_safeReadKey(obj, k);
-        if (bh_isMediaCandidate(val)) return val;
+        if (bh_isRealIGMedia(val)) {
+            UIAlertController *alert = bh_buildValidAlert(val, pageIdx);
+            if (alert) return alert;
+        }
     }
 
-    id propMedia = bh_scanPropertiesForMedia(obj);
-    if (propMedia) return propMedia;
+    // 仅扫描当前对象的 IGMedia 类型属性，绝不误认 MediaInfo/ViewModel 等包装类
+    const char *cn = class_getName([obj class]);
+    if (cn && (strncmp(cn, "IG", 2) == 0 || strncmp(cn, "_Tt", 3) == 0)) {
+        unsigned int pCount = 0;
+        objc_property_t *props = class_copyPropertyList([obj class], &pCount);
+        if (props) {
+            for (unsigned int i = 0; i < pCount; i++) {
+                const char *pname = property_getName(props[i]);
+                if (!pname) continue;
+                NSString *key = [NSString stringWithUTF8String:pname];
+                NSString *low = key.lowercaseString;
+                if ([low containsString:@"media"] || [low containsString:@"post"] || [low containsString:@"feeditem"]) {
+                    id val = bh_safeReadKey(obj, key);
+                    if (bh_isRealIGMedia(val)) {
+                        UIAlertController *alert = bh_buildValidAlert(val, pageIdx);
+                        if (alert) {
+                            free(props);
+                            return alert;
+                        }
+                    }
+                }
+            }
+            free(props);
+        }
+    }
 
     if (depth < 3) {
         NSArray<NSString *> *nestedKeys = @[
-            @"viewModel", @"_viewModel", @"delegate", @"_delegate",
-            @"sectionController", @"_sectionController", @"mediaDelegate",
-            @"video", @"model", @"_model", @"dataSource", @"overlayView", @"controlsOverlay"
+            @"controlsOverlay", @"_controlsOverlay", @"overlayView", @"_overlayView",
+            @"delegate", @"_delegate", @"viewModel", @"_viewModel",
+            @"sectionController", @"_sectionController", @"mediaInfo", @"_mediaInfo",
+            @"mediaDelegate", @"model", @"_model", @"dataSource", @"video"
         ];
         for (NSString *k in nestedKeys) {
             id val = bh_safeReadKey(obj, k);
             if (val && ![val isKindOfClass:[NSString class]] && ![val isKindOfClass:[NSNumber class]]) {
-                id found = bh_findMediaInObject(val, depth + 1, visited);
-                if (found) return found;
+                UIAlertController *alert = bh_findValidAlertInObject(val, pageIdx, depth + 1, visited);
+                if (alert) return alert;
             }
         }
     }
     return nil;
 }
 
-static id bh_findMediaFromCollectionSection(UICollectionViewCell *cell, UICollectionView *cv, NSMutableSet *visited) {
+static UIAlertController *bh_findValidAlertInSubviews(UIView *root, NSInteger pageIdx, int depth, NSMutableSet *visited) {
+    if (!root || depth > 4) return nil;
+    UIAlertController *alert = bh_findValidAlertInObject(root, pageIdx, 0, visited);
+    if (alert) return alert;
+    for (UIView *sub in root.subviews) {
+        alert = bh_findValidAlertInSubviews(sub, pageIdx, depth + 1, visited);
+        if (alert) return alert;
+    }
+    return nil;
+}
+
+static UIAlertController *bh_findValidAlertFromCollectionSection(UICollectionViewCell *cell, UICollectionView *cv, NSInteger pageIdx, NSMutableSet *visited) {
     if (!cell || !cv) return nil;
     NSIndexPath *ip = [cv indexPathForCell:cell];
+    if (!ip) return nil;
 
-    // 1. 直接查询 IGListAdapter 的 objectAtSection: 和 sectionControllerForSection:（单图帖 100% 命中）
-    if (ip) {
-        NSMutableArray *adapters = [NSMutableArray array];
-        if (cv.dataSource) [adapters addObject:cv.dataSource];
-        if (cv.delegate && cv.delegate != cv.dataSource) [adapters addObject:cv.delegate];
+    // 1. 查询 IGListAdapter（objectAtSection: / sectionControllerForSection:）
+    NSMutableArray *adapters = [NSMutableArray array];
+    if (cv.dataSource) [adapters addObject:cv.dataSource];
+    if (cv.delegate && cv.delegate != cv.dataSource) [adapters addObject:cv.delegate];
 
-        SEL objAtSecSel = @selector(objectAtSection:);
-        SEL scAtSecSel = @selector(sectionControllerForSection:);
+    SEL objAtSecSel = @selector(objectAtSection:);
+    SEL scAtSecSel = @selector(sectionControllerForSection:);
 
-        for (id raw in adapters) {
-            NSMutableArray *targets = [NSMutableArray arrayWithObject:raw];
-            for (NSString *tk in @[@"_target", @"target", @"_collectionViewTarget", @"_adapter", @"adapter"]) {
-                id unwrapped = bh_safeReadKey(raw, tk);
-                if (unwrapped && ![targets containsObject:unwrapped]) [targets addObject:unwrapped];
+    for (id raw in adapters) {
+        NSMutableArray *targets = [NSMutableArray arrayWithObject:raw];
+        for (NSString *tk in @[@"_target", @"target", @"_collectionViewTarget", @"_adapter", @"adapter"]) {
+            id unwrapped = bh_safeReadKey(raw, tk);
+            if (unwrapped && ![targets containsObject:unwrapped]) [targets addObject:unwrapped];
+        }
+        for (id t in targets) {
+            if ([t respondsToSelector:objAtSecSel]) {
+                @try {
+                    id secObj = ((id(*)(id, SEL, NSInteger))objc_msgSend)(t, objAtSecSel, ip.section);
+                    UIAlertController *alert = bh_findValidAlertInObject(secObj, pageIdx, 0, visited);
+                    if (alert) return alert;
+                } @catch (NSException *e) {}
             }
-            for (id t in targets) {
-                if ([t respondsToSelector:objAtSecSel]) {
-                    @try {
-                        id secObj = ((id(*)(id, SEL, NSInteger))objc_msgSend)(t, objAtSecSel, ip.section);
-                        id m = bh_findMediaInObject(secObj, 0, visited);
-                        if (m) return m;
-                    } @catch (NSException *e) {}
-                }
-                if ([t respondsToSelector:scAtSecSel]) {
-                    @try {
-                        id sc = ((id(*)(id, SEL, NSInteger))objc_msgSend)(t, scAtSecSel, ip.section);
-                        id m = bh_findMediaInObject(sc, 0, visited);
-                        if (m) return m;
-                    } @catch (NSException *e) {}
-                }
+            if ([t respondsToSelector:scAtSecSel]) {
+                @try {
+                    id sc = ((id(*)(id, SEL, NSInteger))objc_msgSend)(t, scAtSecSel, ip.section);
+                    UIAlertController *alert = bh_findValidAlertInObject(sc, pageIdx, 0, visited);
+                    if (alert) return alert;
+                } @catch (NSException *e) {}
             }
         }
+    }
 
-        // 2. 同 Section 兄弟 Cell 查找（直接命中已验证可用的 IGFeedItemUFICell -> delegate -> _media）
-        for (UICollectionViewCell *sib in cv.visibleCells) {
-            NSIndexPath *sibIP = [cv indexPathForCell:sib];
-            if (!sibIP || sibIP.section != ip.section) continue;
-            id m = bh_findMediaInObject(sib, 0, visited);
-            if (m) return m;
-            // 进一步检查兄弟 Cell 内的 UFI 视图
-            for (UIView *sub in sib.contentView.subviews) {
-                id sm = bh_findMediaInObject(sub, 0, visited);
-                if (sm) return sm;
-            }
+    // 2. 同 Section 兄弟 Cell（直接复用主页下方 UFI 按钮的 IGFeedItemUFICell -> delegate -> _media 路径）
+    for (UICollectionViewCell *sib in cv.visibleCells) {
+        NSIndexPath *sibIP = [cv indexPathForCell:sib];
+        if (!sibIP || sibIP.section != ip.section) continue;
+        UIAlertController *alert = bh_findValidAlertInObject(sib, pageIdx, 0, visited);
+        if (alert) return alert;
+        for (UIView *sub in sib.contentView.subviews) {
+            alert = bh_findValidAlertInObject(sub, pageIdx, 0, visited);
+            if (alert) return alert;
         }
     }
     return nil;
@@ -2054,105 +2081,108 @@ static void bh_findLargestImage(UIView *v, UIImage *__strong *bestImg, CGFloat *
     }
 }
 
-static id bh_extractMediaAndIndex(UIView *startView, NSInteger *outIndex) {
-    if (outIndex) *outIndex = 0;
-    NSMutableSet *visited = [NSMutableSet set];
-    id foundMedia = nil;
-    BOOL gotIndex = NO;
-
-    UICollectionViewCell *outerFeedCell = nil;
-    UICollectionView *outerFeedCV = nil;
-
+static NSInteger bh_detectCarouselPageIndex(UIView *startView) {
     UIResponder *cur = startView;
-    for (int step = 0; step < 20 && cur; step++) {
-        if (!gotIndex) {
-            for (NSString *idxKey in @[@"pageControlCurrentPage", @"currentPage", @"currentCarouselIndex", @"currentIndex"]) {
-                if ([cur respondsToSelector:NSSelectorFromString(idxKey)]) {
-                    @try {
-                        id idxObj = [cur valueForKey:idxKey];
-                        if ([idxObj isKindOfClass:[NSNumber class]]) {
-                            if (outIndex) *outIndex = [idxObj integerValue];
-                            gotIndex = YES;
-                            break;
-                        }
-                    } @catch (NSException *e) {}
-                }
+    for (int step = 0; step < 16 && cur; step++) {
+        // 仅读取明确的轮播页码键，避免误把 Reels 纵向索引当成轮播页码
+        for (NSString *idxKey in @[@"pageControlCurrentPage", @"currentCarouselIndex"]) {
+            if ([cur respondsToSelector:NSSelectorFromString(idxKey)]) {
+                @try {
+                    id idxObj = [cur valueForKey:idxKey];
+                    if ([idxObj isKindOfClass:[NSNumber class]]) {
+                        return [idxObj integerValue];
+                    }
+                } @catch (NSException *e) {}
             }
-            if (!gotIndex && [cur isKindOfClass:[UICollectionViewCell class]]) {
-                UIView *sv = [(UIView *)cur superview];
-                if ([sv isKindOfClass:[UICollectionView class]]) {
+        }
+        if ([cur isKindOfClass:[UICollectionViewCell class]]) {
+            UIView *sv = [(UIView *)cur superview];
+            if ([sv isKindOfClass:[UICollectionView class]]) {
+                UICollectionViewLayout *layout = [(UICollectionView *)sv collectionViewLayout];
+                if ([layout isKindOfClass:[UICollectionViewFlowLayout class]] &&
+                    [(UICollectionViewFlowLayout *)layout scrollDirection] == UICollectionViewScrollDirectionHorizontal) {
                     NSIndexPath *ip = [(UICollectionView *)sv indexPathForCell:(UICollectionViewCell *)cur];
                     if (ip && [(UICollectionView *)sv numberOfItemsInSection:ip.section] > 1) {
-                        UICollectionViewLayout *layout = [(UICollectionView *)sv collectionViewLayout];
-                        if ([layout isKindOfClass:[UICollectionViewFlowLayout class]] &&
-                            [(UICollectionViewFlowLayout *)layout scrollDirection] == UICollectionViewScrollDirectionHorizontal) {
-                            if (outIndex) *outIndex = ip.item;
-                            gotIndex = YES;
-                        }
+                        return ip.item;
                     }
                 }
             }
         }
+        cur = [cur nextResponder];
+    }
+    return 0;
+}
+
+static UIAlertController *bh_extractValidAlertFromView(UIView *startView) {
+    NSInteger pageIdx = bh_detectCarouselPageIndex(startView);
+    NSMutableSet *visited = [NSMutableSet set];
+
+    // 1. 先检查当前视图及其浅层子视图（直接命中 Reels 的 ControlsOverlayView.media）
+    UIAlertController *alert = bh_findValidAlertInSubviews(startView, pageIdx, 0, visited);
+    if (alert) return alert;
+
+    // 2. 沿响应链向上逐层查找，同时记录经过的 CollectionViewCell 供 Section 精确提取
+    NSMutableArray<UICollectionViewCell *> *cells = [NSMutableArray array];
+    NSMutableArray<UICollectionView *> *cvs = [NSMutableArray array];
+
+    UIResponder *cur = [startView nextResponder];
+    for (int step = 0; step < 22 && cur; step++) {
+        alert = bh_findValidAlertInObject(cur, pageIdx, 0, visited);
+        if (alert) return alert;
 
         if ([cur isKindOfClass:[UICollectionViewCell class]]) {
             UIView *sv = [(UIView *)cur superview];
             if ([sv isKindOfClass:[UICollectionView class]]) {
-                outerFeedCell = (UICollectionViewCell *)cur;
-                outerFeedCV = (UICollectionView *)sv;
+                [cells addObject:(UICollectionViewCell *)cur];
+                [cvs addObject:(UICollectionView *)sv];
             }
         }
-
-        if (!foundMedia) {
-            foundMedia = bh_findMediaInObject(cur, 0, visited);
-        }
-        if (foundMedia && gotIndex) break;
         cur = [cur nextResponder];
     }
 
-    // 单图帖核心补救：通过外层 UICollectionView 的 IGListAdapter / 同组 UFI Cell 精确提取 IGMedia
-    if (!foundMedia && outerFeedCell && outerFeedCV) {
-        foundMedia = bh_findMediaFromCollectionSection(outerFeedCell, outerFeedCV, visited);
+    // 3. 通过外层列表的 IGListAdapter 与同组 UFI Cell 查找（覆盖主页单图与主页视频）
+    for (NSUInteger i = 0; i < cells.count; i++) {
+        alert = bh_findValidAlertFromCollectionSection(cells[i], cvs[i], pageIdx, visited);
+        if (alert) return alert;
     }
 
-    if (!foundMedia) {
-        UIView *v = startView;
-        for (int step = 0; step < 15 && v; step++) {
-            if ([v isKindOfClass:[UICollectionViewCell class]] && [v.superview isKindOfClass:[UICollectionView class]]) {
-                foundMedia = bh_findMediaFromCollectionSection((UICollectionViewCell *)v, (UICollectionView *)v.superview, visited);
-                if (foundMedia) break;
-            }
-            foundMedia = bh_findMediaInObject(v, 0, visited);
-            if (foundMedia) break;
-            v = v.superview;
+    // 4. 沿 superview 链兜底扫描
+    UIView *v = startView.superview;
+    for (int step = 0; step < 14 && v; step++) {
+        if ([v isKindOfClass:[UICollectionViewCell class]] && [v.superview isKindOfClass:[UICollectionView class]]) {
+            alert = bh_findValidAlertFromCollectionSection((UICollectionViewCell *)v, (UICollectionView *)v.superview, pageIdx, visited);
+            if (alert) return alert;
         }
+        alert = bh_findValidAlertInObject(v, pageIdx, 0, visited);
+        if (alert) return alert;
+        v = v.superview;
     }
-    return foundMedia;
+    return nil;
 }
 
 static void bh_triggerDownloadFromView(UIView *sourceView) {
-    NSInteger pageIdx = 0;
-    id media = bh_extractMediaAndIndex(sourceView, &pageIdx);
     UIViewController *topVC = topMostController();
-    if (media) {
-        UIAlertController *alert = showDownloadMediaAlert((IGMedia *)media, [BHUniversalDownloadHandler shared], pageIdx);
-        if (alert) {
-            [topVC presentViewController:alert animated:YES completion:nil];
-            return;
-        }
+    UIAlertController *alert = bh_extractValidAlertFromView(sourceView);
+    if (alert) {
+        [topVC presentViewController:alert animated:YES completion:nil];
+        return;
     }
 
-    // 单图最终兜底：直接提取当前画面已加载的高清 UIImage 保存
-    UIImage *fallbackImg = nil;
-    CGFloat bestArea = 0.0;
-    bh_findLargestImage(sourceView, &fallbackImg, &bestArea, 0);
-    if (fallbackImg) {
-        NSData *jpegData = UIImageJPEGRepresentation(fallbackImg, 0.98);
-        if (jpegData.length > 0) {
-            NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
-            NSURL *outURL = [[NSURL fileURLWithPath:docPath] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.jpg", NSUUID.UUID.UUIDString]];
-            if ([jpegData writeToURL:outURL atomically:YES]) {
-                [BHIManager showSaveVC:outURL];
-                return;
+    // 仅在纯图片视图（IGFeedPhotoView）下启用直取已渲染高清图兜底，避免视频误存静态缩略图
+    BOOL isPhotoView = ([sourceView viewWithTag:9991] != nil);
+    if (isPhotoView) {
+        UIImage *fallbackImg = nil;
+        CGFloat bestArea = 0.0;
+        bh_findLargestImage(sourceView, &fallbackImg, &bestArea, 0);
+        if (fallbackImg) {
+            NSData *jpegData = UIImageJPEGRepresentation(fallbackImg, 0.98);
+            if (jpegData.length > 0) {
+                NSString *docPath = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+                NSURL *outURL = [[NSURL fileURLWithPath:docPath] URLByAppendingPathComponent:[NSString stringWithFormat:@"%@.jpg", NSUUID.UUID.UUIDString]];
+                if ([jpegData writeToURL:outURL atomically:YES]) {
+                    [BHIManager showSaveVC:outURL];
+                    return;
+                }
             }
         }
     }
